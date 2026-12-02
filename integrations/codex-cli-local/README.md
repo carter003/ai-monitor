@@ -4,6 +4,7 @@
 
 - 手动执行 `/clear` 或 `/clear 名称` 时，TUI 将当前线程实际生效的模型和推理强度交给新线程。数据只来自触发命令的会话。`/new` 和批准计划时的“清空并执行”继续使用原有流程。Cloud 线程的启动设置由服务端决定。
 - 用 `/plan` 或模式切换键进入 Plan 时保留当前模型。Plan 的推理强度继续按原有配置解析。在 Plan 中手动清空会继承清空时生效的强度。
+- 在 Herdr 环境中运行时（`HERDR_ENV=1` 且 `HERDR_PANE_ID`/`HERDR_SOCKET_PATH` 非空），TUI 在会话启动、切换、模型变更及退出时以自身面板环境异步触发 `$CODEX_HOME/herdr-tps-hook`（并在连接共享 `app-server-daemon` 时同步触发 `$CODEX_HOME/herdr-agent-state.sh session`），解决共享 daemon 进程不携带各 TUI 面板环境变量导致侧栏 `$model`/`$tps` 与会话绑定缺失的问题。
 
 ## 如何升级
 
@@ -28,6 +29,7 @@ git apply --check "$integration/local-fixes.patch"
 git apply "$integration/local-fixes.patch"
 cd codex-rs
 cargo build --release --locked -p codex-cli --bin codex
+RUST_MIN_STACK=33554432 cargo test --release --locked -p codex-tui --lib app::herdr_tps::tests
 RUST_MIN_STACK=33554432 cargo test --release --locked -p codex-tui --lib replacement_uses_server_defaults_and_preserves_explicit_launch_settings
 RUST_MIN_STACK=33554432 cargo test --release --locked -p codex-tui --lib entering_plan_keeps_selected_model_over_catalog_preset
 ```
@@ -48,7 +50,8 @@ sha256sum "$integration/local-fixes.patch" "$package/bin/codex"
 | [local-fixes.patch](local-fixes.patch) | 仓库中可迁移的 Rust 源码和回归用例。以下源码路径相对于上游 `codex-rs/tui/src/`。 |
 | `app/session_lifecycle.rs` | `start_fresh_session` 识别手动清空；`prepare_fresh_session` 在创建线程前，将当前会话的模型和有效推理强度写入本次请求配置。 |
 | `chatwidget/settings.rs` | `set_collaboration_mask_from_user_action` 在用户进入 Plan 时沿用当前模型，推理强度交给既有 Plan 配置解析。 |
-| `app/tests/new_session_tests.rs`、`chatwidget/tests/plan_mode.rs` | 分别验证 `thread/start` 实际参数和 Plan 预设指定另一模型时的行为。 |
+| `app.rs`、`app/herdr_tps.rs`、`app/startup.rs` | Herdr 面板下由 TUI 进程直接触发 `$CODEX_HOME/herdr-tps-hook`（启动/切换/模型变更/退出）及非内嵌模式下的 `$CODEX_HOME/herdr-agent-state.sh session`。 |
+| `app/tests/new_session_tests.rs`、`chatwidget/tests/plan_mode.rs`、`app/herdr_tps.rs` | 分别验证 `thread/start` 实际参数、Plan 预设模型保留及 Herdr 同步快照/去重行为。 |
 | [install.sh](install.sh)、[launch](launch) | 安装器校验版本和产物哈希并切换全局入口；启动器按官方基线选择可执行文件，并把 `codex update` 交给官方程序。 |
 
 ## 全局入口与回滚
@@ -73,6 +76,10 @@ ln -sfnT "$HOME/.codex/packages/standalone/current/bin/codex" "$HOME/.local/bin/
 
 2026-11-27 使用全局入口启动两个隔离终端，将模型请求发往本机模拟服务。A 选 Sol/medium 后，B 完成 Astra/low 回合。A 执行 `/clear` 的首个用户请求仍为 Sol/medium。通过 `/plan` 和 Shift+Tab 进入 Plan 时实际请求为 Sol/high，与测试配置的 Plan 强度一致。在 Plan 中执行 `/clear fresh` 后，请求沿用 Sol/high。B 继续使用 Astra/low。内嵌服务端及通过 Unix 套接字连接同版本官方 app-server 均通过验证。
 
-补丁 SHA-256 为 `6a7e8b3b9f7157004968b987f0a935bab87946686eb79ef0433cc59570af2422`。本机 Linux GNU 可执行文件 SHA-256 为 `22dee81da43df2980fbe6c8195a46deee95851e7a007efc708b089face962a84`。
+2026-11-28 补充 `app/herdr_tps.rs` 后重新编译并安装：在连接运行中共享 `app-server-daemon` 的真实环境下启动 2 个隔离 PTY 的 Codex TUI，验证两面板均即时上报各自 `$model`/`$tps` 与 `agent_session`、仅拉起 1 个全局共享 `codex-herdr-sidecar.js`（约 53.8 MB）、单个退出只清对应面板、全部退出后共享 sidecar 自动清理并退出。
+
+当前补丁 SHA-256 为 `786595c435c92a97a1962b9e653a3daa7b418f967bbabea286d49d7814b85143`。本机 Linux GNU 可执行文件 SHA-256 为 `d2004c5e8703aa9782a15949c841fafa2dab723e4cef78aa439f0882fed38b8d`。
+
+（2026-11-27 初版 `/clear` + Plan 补丁 SHA-256 为 `6a7e8b3b9f7157004968b987f0a935bab87946686eb79ef0433cc59570af2422`，二进制 SHA-256 为 `22dee81da43df2980fbe6c8195a46deee95851e7a007efc708b089face962a84`。）
 
 Rust 回归覆盖 62 项 Plan 用例和 31 项新会话用例。本机测试进程使用 `RUST_MIN_STACK=33554432`。原样运行时有一份上游界面快照预期开发版标题 `v0.0.0`，实际为发布版 `v0.172.0`。仅临时对齐快照中的版本号后，31 项全部通过。原快照已还原，版本号调整未进入补丁。

@@ -13,6 +13,7 @@ const runtime = process.env.HERDR_TPS_RUNTIME_DIR || path.join(root, '.runtime')
 const loginShell = path.basename(process.env.SHELL || 'bash');
 const shell = process.env.HERDR_TPS_SHELL_RC || path.join(home, loginShell === 'zsh' ? '.zshrc' : '.bashrc');
 const config = path.join(home, '.codex/config.toml');
+const codexHook = path.join(home, '.codex/herdr-tps-hook');
 const herdr = process.env.HERDR_TPS_CONFIG || path.join(home, '.config/herdr/config.toml');
 const extensions = path.join(home, '.omp/agent/extensions');
 const dry = process.argv.includes('--dry-run');
@@ -34,7 +35,8 @@ function strip(content, start, finish) {
   return content.slice(0, a) + content.slice(b + finish.length).replace(/^\n/, '');
 }
 function plan(file, value, kind = 'file') {
-  if (kind === 'file' && read(file) === value) return;
+  if ((kind === 'file' || kind === 'script') && read(file) === value &&
+      (kind !== 'script' || (exists(file) && (fs.lstatSync(file).mode & 0o111) === 0o111))) return;
   if (kind === 'link' && exists(file) && fs.lstatSync(file).isSymbolicLink() && fs.readlinkSync(file) === value) return;
   if (kind === 'remove' && !exists(file)) return;
   changes.push({ file, value, kind });
@@ -115,10 +117,20 @@ function main() {
   }
   plan(shell, shellContent);
   let codexContent = strip(read(config), begin, end);
+  const hookHeader = '# managed by herdr-tps';
   if (!uninstall) {
     const command = `${quote(process.execPath)} ${quote(path.join(root, 'codex-herdr-hook.js'))}`;
     codexContent = `${codexContent.trimEnd()}\n\n${begin}\n` + ['SessionStart', 'SessionEnd'].map((event) =>
       `[[hooks.${event}]]\n[[hooks.${event}.hooks]]\ntype = "command"\ncommand = ${JSON.stringify(`${command} ${event === 'SessionStart' ? 'start' : 'end'}`)}\ntimeout = 3\n`).join('\n') + `${end}\n`;
+    if (exists(codexHook) && (!fs.lstatSync(codexHook).isFile() || !read(codexHook).includes(hookHeader))) {
+      throw new Error(`Unmanaged Codex hook launcher: ${codexHook}`);
+    }
+    plan(codexHook, `#!/bin/sh\n${hookHeader}\nexec ${command} "$@"\n`, 'script');
+  } else if (exists(codexHook)) {
+    if (!fs.lstatSync(codexHook).isFile() || !read(codexHook).includes(hookHeader)) {
+      throw new Error(`Refusing to remove an unmanaged entry: ${codexHook}`);
+    }
+    plan(codexHook, undefined, 'remove');
   }
   toml(codexContent); plan(config, codexContent);
   if (!uninstall) {
@@ -178,9 +190,11 @@ function main() {
       const temp = `${file}.tmp-herdr-tps-${stamp}`;
       if (kind === 'link') fs.symlinkSync(value, temp);
       else if (kind === 'binary') { fs.copyFileSync(value, temp); fs.chmodSync(temp, 0o755); }
+      else if (kind === 'script') { fs.writeFileSync(temp, value, { mode: 0o755 }); fs.chmodSync(temp, 0o755); }
       else { fs.writeFileSync(temp, value, { mode: exists(file) ? fs.statSync(file).mode & 0o777 : 0o600 }); }
       fs.renameSync(temp, file);
       if (kind === 'binary') check(file, ['--version']);
+      if (kind === 'script') check('sh', ['-n', file]);
     }
     if (exists(shell)) {
       const rcName = path.basename(shell);

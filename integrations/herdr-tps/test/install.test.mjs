@@ -31,9 +31,14 @@ test('installer dry-run is read only, appends trusted groups in order, and unins
   assert.equal((next.match(/\[\[hooks.SessionEnd\]\]/g)||[]).length,1);
   assert.equal((next.match(/trusted = true/g)||[]).length,1);
   assert.equal(fs.existsSync(path.join(home,'.codex/.hook-trust')),false);
+  const hookLauncher = path.join(home,'.codex/herdr-tps-hook');
+  assert.ok(fs.existsSync(hookLauncher));
+  assert.equal((fs.statSync(hookLauncher).mode & 0o111) !== 0, true);
+  assert.match(fs.readFileSync(hookLauncher,'utf8'),/# managed by herdr-tps/);
   result=run();assert.equal(result.status,0,result.stderr);assert.equal(fs.readFileSync(config,'utf8'),next);
   assert.equal(fs.readFileSync(path.join(home,'.bashrc'),'utf8'),'export KEEP=1\n');
   result=run('--uninstall');assert.equal(result.status,0,result.stderr);
+  assert.equal(fs.existsSync(hookLauncher),false);
   assert.equal(fs.readFileSync(config,'utf8').trimEnd(),original.trimEnd());
   assert.ok(fs.existsSync(path.join(home,'.local/bin/omp')));
   assert.ok(fs.existsSync(path.join(home,'.local/bin/codex')));

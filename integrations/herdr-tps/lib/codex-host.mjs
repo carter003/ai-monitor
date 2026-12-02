@@ -47,9 +47,26 @@ export function findCodexHost(paneId, pid = process.ppid, proc = '/proc') {
   return undefined;
 }
 
-export function paneStateFile(paneId) {
+export function stateDir() {
   const root = process.env.XDG_RUNTIME_DIR || `/run/user/${process.getuid()}`;
-  return path.join(root, 'herdr-tps', `codex-${createHash('sha256').update(paneId).digest('hex').slice(0, 16)}.json`);
+  return path.join(root, 'herdr-tps');
+}
+
+export function daemonStateFile() {
+  return path.join(stateDir(), 'codex-sidecar.json');
+}
+
+export function paneStateFile(paneId) {
+  return path.join(stateDir(), `codex-${createHash('sha256').update(paneId).digest('hex').slice(0, 16)}.json`);
+}
+
+export function listPaneStateFiles(dir = stateDir()) {
+  try {
+    return fs.readdirSync(dir)
+      .filter((name) => /^codex-[0-9a-f]{16}\.json$/.test(name))
+      .sort()
+      .map((name) => path.join(dir, name));
+  } catch { return []; }
 }
 // flock locks the shared open file description (fd 3 in the helper). Keep
 // the inode in place so concurrent hooks and sidecars serialize on one lock.

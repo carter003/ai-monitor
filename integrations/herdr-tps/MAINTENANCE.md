@@ -9,15 +9,15 @@
 | `omp-subagent-model.js` | 未配置 task 角色与定义匹配的 eval 默认角色继承父模型 |
 | `omp-herdr-tps.js` | 根 UI 会话的模型、原生 Tokenizer、用量校正和历史 TPS |
 | `lib/herdr-metadata-publisher.mjs` | Unix Socket 发布、串行队列、TTL、错误隔离 |
-| `codex-herdr-hook.js` | 根会话校验、原子状态、同面板实例复用、脱离 Hook 管道 |
-| `lib/codex-host.mjs` | `/proc` PID/starttime 身份、命令门禁、配置初始模型 |
-| `codex-herdr-sidecar.js` | 增量文件读取、会话切换、心跳和宿主退出清理 |
+| `codex-herdr-hook.js` | 根会话校验、原子状态、全局单实例复用、脱离 Hook 管道 |
+| `lib/codex-host.mjs` | `/proc` PID/starttime 身份、命令门禁、全局/面板状态路径、配置初始模型 |
+| `codex-herdr-sidecar.js` | 全局单实例多面板增量读取、模型热跟随、心跳、宿主退出清理与空闲自退 |
 | `lib/codex-rollout-follower.mjs` | UTF8 半行保护、模型事件、权威 output tokens 与生成时长 |
-| `install.mjs` | 预检、备份、原子二进制归位、扩展/Hook 安装与卸载 |
+| `install.mjs` | 预检、备份、原子二进制归位、扩展/Hook 及 `~/.codex/herdr-tps-hook` 安装与卸载 |
 
 模型继承内部路径通过 try/catch 隔离；TPS 只在 Herdr 环境加载公开 Tokenizer。OMP 进入根 UI 后设置 `HERDR_TPS_OMP_TOPLEVEL=String(process.pid)`；同 PID 热重载放行，派生进程 PID 不同则禁止上报。Codex Hook 对任何非空 OMP 标记退出。Publisher 在创建时保存资格，避免根进程自身标记关闭已启动的发布器。
 
-Codex 状态位于 `${XDG_RUNTIME_DIR:-/run/user/$UID}/herdr-tps/codex-<pane hash>.json`，权限 0600。身份为 PID 与 starttime，避免 PID 复用。Hook 用排他锁串行化，状态经临时文件 rename 更新。后台进程必须 `detached: true, stdio: 'ignore'` 并 `unref()`，不得继承 Codex 等待 EOF 的输出管道。
+Codex 面板状态位于 `${XDG_RUNTIME_DIR:-/run/user/$UID}/herdr-tps/codex-<pane hash>.json`，全局共享观察器状态位于同目录 `codex-sidecar.json`（均权限 0600）。身份为 PID 与 starttime，避免 PID 复用。Hook 与观察器在 `codex-sidecar.json.flock` 上用排他锁串行化，状态经临时文件 rename 更新；当所有面板退出且清理完成后，共享观察器自动移除 `codex-sidecar.json` 并退出。后台进程必须 `detached: true, stdio: 'ignore'` 并 `unref()`，不得继承 Codex 等待 EOF 的输出管道。安装器在 `~/.codex/herdr-tps-hook` 放置绝对 Node 路径启动脚本，供共享 `app-server-daemon` 模式下的 Codex TUI 直接以自身 `HERDR_PANE_ID` 触发。
 
 新增 Hook 始终追加独立分组，不挪动官方 SessionStart 首组，不改 `[hooks.state]` 或 `.hook-trust`。用户首次打开 TUI 通过原生信任提示确认。卸载只能移除受管新分组，保留官方条目和原生 CLI。
 

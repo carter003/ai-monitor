@@ -96,18 +96,88 @@ readline.createInterface({input:process.stdin}).on('line', line => {
   await until(() => releaseClear);
   send('start',{...input,session_id:'replacement',model:'after-clear'});
   await until(() => messages.some(m => m.tokens?.model === 'after-clear'));
-  assert.notEqual(JSON.parse(fs.readFileSync(stateFile)).sidecarPid, first.sidecarPid);
+  assert.equal(JSON.parse(fs.readFileSync(stateFile)).sidecarPid, first.sidecarPid);
   releaseClear();
-  await until(() => !processIdentity(first.sidecarPid));
+  await pause(100);
+  assert.ok(processIdentity(first.sidecarPid), 'shared sidecar stays alive for active replacement');
   assert.equal(JSON.parse(fs.readFileSync(stateFile)).sessionId, 'replacement');
   send('end',{...input,session_id:'replacement'});
   await until(() => !fs.existsSync(stateFile));
+  await until(() => !processIdentity(first.sidecarPid));
   assert.ok(processIdentity(host.pid), 'normal SessionEnd leaves the native host running');
   send('start',{...input,session_id:'three',model:'last'});
   await until(() => messages.some(m => m.tokens?.model === 'last'));
   host.kill('SIGKILL');
   await until(() => !fs.existsSync(stateFile));
   assert.ok(messages.some(m => m.tokens?.model === null && m.tokens?.tps === null));
+});
+
+test('global single-instance sidecar multiplexes multiple panes, handles unmaterialized rollout and model switches, and exits when idle', { timeout: 15000 }, async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'herdr-multi-pane-'));
+  const socket = path.join(root, 'daemon.sock'), messages = [];
+  const server = net.createServer(client => {
+    let input = '';
+    client.on('data', chunk => {
+      input += chunk;
+      if (!input.includes('\n')) return;
+      const request = JSON.parse(input.slice(0, input.indexOf('\n')));
+      messages.push(request.params);
+      client.end(JSON.stringify({ id: request.id, result: {} }) + '\n');
+    });
+  });
+  await new Promise(resolve => server.listen(socket, resolve));
+  const fixture = path.join(root, 'host.mjs');
+  fs.writeFileSync(fixture, `import {spawnSync} from 'node:child_process';
+import readline from 'node:readline';
+process.stdout.write('ready\\n');
+readline.createInterface({input:process.stdin}).on('line', line => {
+ const {event, input} = JSON.parse(line);
+ const result = spawnSync(process.execPath, [${JSON.stringify(hook)},event], {input:JSON.stringify(input)});
+ process.stdout.write('done:'+result.status+'\\n');
+});`);
+  const spawnHost = (paneId) => {
+    const env = { ...process.env, HERDR_ENV: '1', HERDR_PANE_ID: paneId, HERDR_SOCKET_PATH: socket, XDG_RUNTIME_DIR: root };
+    delete env.CODEX_THREAD_ID; delete env.OMPCODE; delete env.HERDR_TPS_OMP_TOPLEVEL;
+    const child = spawn('bash', ['-c', 'exec -a codex "$NODE_TEST_BIN" "$HOST_TEST_FILE"'],
+      { env: { ...env, NODE_TEST_BIN: process.execPath, HOST_TEST_FILE: fixture }, stdio: ['pipe', 'pipe', 'pipe'] });
+    let out = ''; child.stdout.on('data', b => { out += b; });
+    return { child, ready: () => out.includes('ready'), send: (event, input) => child.stdin.write(JSON.stringify({ event, input }) + '\n') };
+  };
+  const hostA = spawnHost('pane-a'), hostB = spawnHost('pane-b');
+  const daemonFile = path.join(root, 'herdr-tps', 'codex-sidecar.json');
+  t.after(async () => {
+    hostA.child.kill('SIGKILL'); hostB.child.kill('SIGKILL');
+    if (fs.existsSync(daemonFile)) { const d = JSON.parse(fs.readFileSync(daemonFile, 'utf8')); try { process.kill(d.pid, 'SIGTERM'); } catch {} }
+    await new Promise(resolve => server.close(resolve));
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+  await until(() => hostA.ready() && hostB.ready());
+  // Pane A starts with an unmaterialized rollout path (like a brand-new Codex 0.172.0 thread).
+  const transcriptA = path.join(root, 'rollout-a.jsonl');
+  const transcriptB = path.join(root, 'rollout-b.jsonl');
+  fs.writeFileSync(transcriptB, '');
+  hostA.send('start', { session_id: 'sess-a', transcript_path: transcriptA, model: 'model-a1' });
+  await until(() => messages.some(m => m.pane_id === 'pane-a' && m.tokens?.model === 'model-a1'));
+  const daemonPid = JSON.parse(fs.readFileSync(daemonFile, 'utf8')).pid;
+  hostB.send('start', { session_id: 'sess-b', transcript_path: transcriptB, model: 'model-b1' });
+  await until(() => messages.some(m => m.pane_id === 'pane-b' && m.tokens?.model === 'model-b1'));
+  assert.equal(JSON.parse(fs.readFileSync(daemonFile, 'utf8')).pid, daemonPid, 'second pane reuses the single global sidecar');
+  // Live /model switch in Pane A updates immediately without changing session_id.
+  hostA.send('start', { session_id: 'sess-a', transcript_path: transcriptA, model: 'model-a2' });
+  await until(() => messages.some(m => m.pane_id === 'pane-a' && m.tokens?.model === 'model-a2'));
+  // Materializing Pane A's rollout later streams TPS cleanly.
+  fs.writeFileSync(transcriptA,
+    JSON.stringify({ type: 'event_msg', payload: { type: 'item_completed', started_at_ms: 1000, completed_at_ms: 3000, item: { type: 'Reasoning' } } }) + '\n' +
+    JSON.stringify({ type: 'token_usage_record', payload: { usage: { output_tokens: 120 }, response_id: 'resp-a' } }) + '\n');
+  await until(() => messages.some(m => m.pane_id === 'pane-a' && m.tokens?.tps === '60.0'));
+  // Pane A exits: clears Pane A only; shared daemon stays alive for Pane B.
+  hostA.send('end', { session_id: 'sess-a', transcript_path: transcriptA, model: 'model-a2' });
+  await until(() => messages.some(m => m.pane_id === 'pane-a' && m.tokens?.model === null && m.tokens?.tps === null));
+  assert.ok(processIdentity(daemonPid), 'shared sidecar stays alive while pane-b is active');
+  // Pane B exits: clears Pane B and shared sidecar auto-exits when idle.
+  hostB.child.kill('SIGKILL');
+  await until(() => messages.some(m => m.pane_id === 'pane-b' && m.tokens?.model === null && m.tokens?.tps === null));
+  await until(() => !fs.existsSync(daemonFile) && !processIdentity(daemonPid));
 });
 test('nested hook exits without creating state or sending metadata', () => {
   const result = spawnSync(process.execPath,[hook,'start'],{input:'{}',env:{...process.env,HERDR_ENV:'1',OMPCODE:'1'}});
