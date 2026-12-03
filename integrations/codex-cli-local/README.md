@@ -1,10 +1,12 @@
 # 全局 Codex CLI 升级报告
 
-本补丁基于 OpenAI Codex 的 `rust-v0.172.0`，提交 `3d86e43b075adeba2193ec5c22ac92f55afd82e6`。它适用于当前 Linux 用户在各目录启动的原生交互式 CLI。
+本补丁基于 OpenAI Codex 的 `rust-v0.173.0`，提交 `fcff6f6317b59220fa4a928b10c8f75cc706960d`（0.172.0 的补丁原样适用，未作修改）。它适用于当前 Linux 用户在各目录启动的原生交互式 CLI。
 
 - 手动执行 `/clear` 或 `/clear 名称` 时，TUI 将当前线程实际生效的模型和推理强度交给新线程。数据只来自触发命令的会话。`/new` 和批准计划时的“清空并执行”继续使用原有流程。Cloud 线程的启动设置由服务端决定。
-- 用 `/plan` 或模式切换键进入 Plan 时保留当前模型。Plan 的推理强度继续按原有配置解析。在 Plan 中手动清空会继承清空时生效的强度。
+- 用 `/plan` 或模式切换键进入 Plan 时保留当前模型。Plan 的推理强度继续按原有配置解析。在 Plan 中手动清空会继承清空时生效的强度。官方 0.172.0 和 0.173.0 实测已有相同行为（内置 Plan 预设不带模型），这部分补丁不再起作用，下次升级时从补丁中移除，见“0.173.0 本机验收”。
 - 在 Herdr 环境中运行时（`HERDR_ENV=1` 且 `HERDR_PANE_ID`/`HERDR_SOCKET_PATH` 非空），TUI 在会话启动、切换、模型变更及退出时以自身面板环境异步触发 `$CODEX_HOME/herdr-tps-hook`（并在连接共享 `app-server-daemon` 时同步触发 `$CODEX_HOME/herdr-agent-state.sh session`），解决共享 daemon 进程不携带各 TUI 面板环境变量导致侧栏 `$model`/`$tps` 与会话绑定缺失的问题。
+
+`/clear` 和 Herdr 同步都需要编译。不编译的替代做法是在 Herdr 面板中用 `--no-daemon` 启动，让原生 `SessionStart`/`SessionEnd` hook 拿到面板环境；实测可行，但每个面板的 TUI 约 203 MiB，连接共享 daemon 时为 35–79 MiB，因此不采用。
 
 ## 如何升级
 
@@ -23,18 +25,28 @@ git rev-parse HEAD
 git apply --check "$integration/local-fixes.patch"
 ```
 
-3. **迁移、构建和测试。** 兼容性检查通过后，按下面的命令应用补丁。如果检查失败，按下方代码位置迁移到新实现，用两个回归用例验证，再从目标 tag 导出更新后的补丁。使用 `codex-rs/rust-toolchain.toml` 指定的工具链和上游 Linux 构建依赖。发布 tag 有时只改了 workspace 的版本号；遇到锁文件报错时，核对并同步本地 workspace 包版本，再使用 `--locked` 构建。
+3. **迁移、构建和测试。** 兼容性检查通过后，按下面的命令应用补丁。如果检查失败，按下方代码位置迁移到新实现，用回归用例验证，再从目标 tag 导出更新后的补丁。使用 `codex-rs/rust-toolchain.toml` 指定的工具链和上游 Linux 构建依赖。
+
+- **锁文件。** 发布 tag 的 `Cargo.lock` 有时仍把 workspace 包记为 `0.0.0`，`--locked` 会报 “cannot update the lock file”。用 `cargo update --workspace` 只同步 workspace 包版本，再确认 diff 只有这些版本行，第三方依赖不变。
+- **构建依赖。** 编译需要 OpenSSL、ALSA、libseccomp 的开发头文件和 libclang，以及 cmake/ninja。没有 sudo 时，用 `apt-get download` 取得 `libssl-dev`、`libasound2-dev`、`libseccomp-dev`、`libclang1-19`，以 `dpkg -x` 解包到用户目录，再通过 `PKG_CONFIG_PATH`、`CPATH`、`LIBRARY_PATH`、`LIBCLANG_PATH` 指向它；cmake/ninja 装在 venv 里加入 `PATH`。本机现成的一套在 `~/.local/src/codex-cli-0.172.0.KCHTdJ/build-deps/environment`，同时设置了本地 release 配置（`LTO=false`、`opt-level=2`、`codegen-units=32`、`debug=0`）。构建和测试必须在同一套环境变量下运行，否则缓存失效、从头重编。
+- **一次编译。** 不要先 `cargo build` 再 `cargo test -p codex-tui`：两条命令的 feature 解析不同（`clap`、`zeroize`、`similar`、`predicates`），测试会把 `codex-core`、`codex-app-server`、`codex-tui` 等全部 workspace crate 再编一遍。下面第一条命令一次产出正常构建模式的 `target/release/codex` 和测试二进制；`--test update` 只是为了让 cargo 同时构建 `codex` bin。第二条命令选择相同的包，不再编译，一次运行三个回归过滤器。
+- **耗时。** 0.173.0 在本机（12 线程、19 GiB 内存）上合并编译用了 29 分 38 秒，最长的单元是测试模式的 `codex-tui`（约 17 分钟）；随后的测试运行 8 秒，没有重编。编译要作为不设超时的后台任务运行，中途被终止会作废正在编译的重量级 crate。
 
 ```sh
 git apply "$integration/local-fixes.patch"
 cd codex-rs
-cargo build --release --locked -p codex-cli --bin codex
-RUST_MIN_STACK=33554432 cargo test --release --locked -p codex-tui --lib app::herdr_tps::tests
-RUST_MIN_STACK=33554432 cargo test --release --locked -p codex-tui --lib replacement_uses_server_defaults_and_preserves_explicit_launch_settings
-RUST_MIN_STACK=33554432 cargo test --release --locked -p codex-tui --lib entering_plan_keeps_selected_model_over_catalog_preset
+cargo update --workspace
+git diff --stat Cargo.lock
+cargo test --release --locked -p codex-cli -p codex-tui --lib --test update --no-run
+RUST_MIN_STACK=33554432 cargo test --release --locked -p codex-cli -p codex-tui --lib -- \
+  app::herdr_tps::tests \
+  replacement_uses_server_defaults_and_preserves_explicit_launch_settings \
+  entering_plan_keeps_selected_model_over_catalog_preset
 ```
 
-4. **安装并验收全局入口。** 确认两个测试均实际运行并通过后，在同一目录执行以下命令。然后从全局入口新开两个会话，按文末的双会话场景核对清空后首个用户请求及 Plan 切换，记录新 tag、提交、补丁和二进制 SHA-256。
+发布用的 `codex` 与测试共用一套 feature：和单独 `cargo build -p codex-cli` 相比，只有 `predicates`、`similar` 多启用了几项 feature，二进制 SHA-256 因此不同。验收记录以实际安装的二进制为准。
+
+4. **安装并验收全局入口。** 确认 `codex_tui` 的测试输出里 `app::herdr_tps::tests` 的 3 项、`replacement_uses_server_defaults_and_preserves_explicit_launch_settings` 和 `entering_plan_keeps_selected_model_over_catalog_preset` 共 5 项都实际运行并通过（`codex_cli` 运行 0 项属正常），再在同一目录执行以下命令。然后从全局入口新开两个会话，按文末的双会话场景核对清空后首个用户请求及 Plan 切换，记录新 tag、提交、补丁和二进制 SHA-256。
 
 ```sh
 package=$("$integration/install.sh" target/release/codex)
@@ -72,14 +84,36 @@ readlink -f ~/.codex/packages/standalone/current/bin/codex
 ln -sfnT "$HOME/.codex/packages/standalone/current/bin/codex" "$HOME/.local/bin/codex"
 ```
 
-## 0.172.0 本机验收
+## 0.173.0 本机验收
 
-2026-11-27 使用全局入口启动两个隔离终端，将模型请求发往本机模拟服务。A 选 Sol/medium 后，B 完成 Astra/low 回合。A 执行 `/clear` 的首个用户请求仍为 Sol/medium。通过 `/plan` 和 Shift+Tab 进入 Plan 时实际请求为 Sol/high，与测试配置的 Plan 强度一致。在 Plan 中执行 `/clear fresh` 后，请求沿用 Sol/high。B 继续使用 Astra/low。内嵌服务端及通过 Unix 套接字连接同版本官方 app-server 均通过验证。
+2026-12-03 `codex update` 将官方基线升到 0.173.0，补丁在 `rust-v0.173.0` 上原样应用，按第 3 步一次编译并通过 5 项回归测试，用 `install.sh` 安装。
 
-2026-11-28 补充 `app/herdr_tps.rs` 后重新编译并安装：在连接运行中共享 `app-server-daemon` 的真实环境下启动 2 个隔离 PTY 的 Codex TUI，验证两面板均即时上报各自 `$model`/`$tps` 与 `agent_session`、仅拉起 1 个全局共享 `codex-herdr-sidecar.js`（约 53.8 MB）、单个退出只清对应面板、全部退出后共享 sidecar 自动清理并退出。
+双会话场景沿用 0.172.0 的脚本：从全局入口启动两个隔离终端，请求发往本机模拟服务。以下 4 组的实际请求完全一致：内嵌服务端、通过 Unix 套接字连接官方 0.173.0 app-server，各自用 `/plan` 和 Shift+Tab 进入 Plan。
 
-当前补丁 SHA-256 为 `786595c435c92a97a1962b9e653a3daa7b418f967bbabea286d49d7814b85143`。本机 Linux GNU 可执行文件 SHA-256 为 `d2004c5e8703aa9782a15949c841fafa2dab723e4cef78aa439f0882fed38b8d`。
+| 步骤 | 请求 |
+| --- | --- |
+| A 启动 | Astra/low |
+| B 回合 | Astra/low |
+| A 执行 `/model` 切到 Sol/medium 后执行 `/clear`，首个用户请求 | Sol/medium |
+| A 进入 Plan | Sol/high |
+| A 在 Plan 中执行 `/clear fresh` | Sol/high |
+| B 继续 | Astra/low |
 
-（2026-11-27 初版 `/clear` + Plan 补丁 SHA-256 为 `6a7e8b3b9f7157004968b987f0a935bab87946686eb79ef0433cc59570af2422`，二进制 SHA-256 为 `22dee81da43df2980fbe6c8195a46deee95851e7a007efc708b089face962a84`。）
+表中省略了 A 在 `/clear` 前的一轮 Sol/low。对照组为官方 0.173.0，`/clear` 后回到 Astra/low，确认 `/clear` 补丁仍然需要。
 
-Rust 回归覆盖 62 项 Plan 用例和 31 项新会话用例。本机测试进程使用 `RUST_MIN_STACK=33554432`。原样运行时有一份上游界面快照预期开发版标题 `v0.0.0`，实际为发布版 `v0.172.0`。仅临时对齐快照中的版本号后，31 项全部通过。原快照已还原，版本号调整未进入补丁。
+Plan 补丁另用官方 0.172.0、官方 0.173.0（内嵌和共享 server 两种方式）及补丁版 0.173.0 跑同一序列：`/model` 切到 Sol/medium，`/plan`，Shift+Tab 回 Default，再进 Plan，在 Plan 中 `/model` 切到 Astra/low，回 Default，再 `/plan`。各版本的请求逐项相同。
+
+Herdr 同步在真实 Herdr 面板中验证。两个补丁版 TUI 连接同一个不带 Herdr 环境变量的官方 app-server，结果如下：
+
+- 两个面板在首轮之前就分别上报了各自的 `agent_session` 和 `$model`。
+- `/model` 后侧栏立即更新模型，另一个面板不受影响。
+- 全程只有一个共享 `codex-herdr-sidecar.js`。
+- 一个面板退出只清除该面板。
+
+已知问题：`/clear` 之后，`herdr-tps` 的面板状态已切到新会话，但 Herdr 的 `agent_session` 仍停在旧会话。原因是 `app/herdr_tps.rs` 发给 `herdr-agent-state.sh` 的输入里没有 `source` 字段，脚本因此不带 `session_start_source` 上报，Herdr 不会覆盖已有绑定。手工补报 `session_start_source=clear` 后即可换绑。0.172.0 补丁版存在同样问题，不是本次升级引入的；修复需要改补丁并重新编译。
+
+补丁 SHA-256 为 `786595c435c92a97a1962b9e653a3daa7b418f967bbabea286d49d7814b85143`。本机 Linux GNU 可执行文件 SHA-256 为 `7bacbb7b925163a3d6dabdd33fb4831fe3cc185ca3a4c0bc95e82de52dab4e29`，安装在 `~/.codex/packages/standalone/releases/.local-patches/0.173.0-x86_64-unknown-linux-musl-7bacbb7b…/`。
+
+（0.172.0 的二进制 SHA-256 为 `d2004c5e8703aa9782a15949c841fafa2dab723e4cef78aa439f0882fed38b8d`，`/clear` + Plan 初版补丁为 `6a7e8b3b9f7157004968b987f0a935bab87946686eb79ef0433cc59570af2422`。旧补丁包仍保留在 `.local-patches/` 下。）
+
+本机测试进程使用 `RUST_MIN_STACK=33554432`。
