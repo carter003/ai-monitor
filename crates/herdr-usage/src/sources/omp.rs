@@ -304,12 +304,7 @@ impl OmpState {
                     self.api_key_history.resolve(catalog, native, at)
                 });
                 let (account, reason) = resolved.unwrap_or((None, None));
-                if account.is_none()
-                    && !matches!(
-                        source,
-                        None | Some("sticky_cache")
-                    )
-                {
+                if account.is_none() && !matches!(source, None | Some("sticky_cache")) {
                     return Ok(0);
                 }
                 update.execute(rusqlite::params![

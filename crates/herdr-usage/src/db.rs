@@ -5,7 +5,7 @@
 //! (which the primary key absorbs on replay).
 
 use crate::{cost::Priced, event::ParsedEvent};
-use chrono::{Local, Timelike, TimeZone};
+use chrono::{Local, TimeZone, Timelike};
 use rusqlite::{Connection, OpenFlags};
 use std::path::Path;
 
@@ -201,10 +201,7 @@ pub fn compute_current_hour_start_ms(now_ms: i64) -> Option<i64> {
         chrono::LocalResult::Ambiguous(dt, _) => dt,
         chrono::LocalResult::None => return None,
     };
-    let hour_start = dt
-        .with_minute(0)?
-        .with_second(0)?
-        .with_nanosecond(0)?;
+    let hour_start = dt.with_minute(0)?.with_second(0)?.with_nanosecond(0)?;
     Some(hour_start.timestamp_millis())
 }
 
@@ -536,7 +533,9 @@ mod tests {
         let affected = rollup_closed_hours(&mut connection, now_ms).expect("rollup");
         assert_eq!(affected, 2, "must archive exactly the 2 closed hours");
 
-        let watermark = offset(&connection, HOURLY_ROLLUP_KIND).expect("offset").expect("present");
+        let watermark = offset(&connection, HOURLY_ROLLUP_KIND)
+            .expect("offset")
+            .expect("present");
         assert_eq!(watermark, current_hour_start.to_string());
 
         let rows: Vec<(String, i64, String, i64, i64, Option<f64>, i64)> = {
@@ -559,7 +558,11 @@ mod tests {
             mapped.filter_map(Result::ok).collect()
         };
 
-        assert_eq!(rows.len(), 4, "expected 2 hours x 2 entries (all-models + per-model)");
+        assert_eq!(
+            rows.len(),
+            4,
+            "expected 2 hours x 2 entries (all-models + per-model)"
+        );
 
         for (_day, _hour, model, tokens, events, cost, input) in &rows {
             assert_eq!(*tokens, 110);
@@ -572,11 +575,17 @@ mod tests {
         }
 
         let second_run = rollup_closed_hours(&mut connection, now_ms).expect("second rollup");
-        assert_eq!(second_run, 0, "must be idempotent when within the same hour");
+        assert_eq!(
+            second_run, 0,
+            "must be idempotent when within the same hour"
+        );
 
         let next_hour_now = now_ms + 3600 * 1000;
         let third_run = rollup_closed_hours(&mut connection, next_hour_now).expect("third rollup");
-        assert_eq!(third_run, 1, "previous current hour should now be archived as 1 closed hour");
+        assert_eq!(
+            third_run, 1,
+            "previous current hour should now be archived as 1 closed hour"
+        );
 
         let total_hourly_rows: i64 = connection
             .query_row("SELECT COUNT(*) FROM usage_hourly", [], |r| r.get(0))

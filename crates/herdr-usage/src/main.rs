@@ -101,7 +101,7 @@ fn main() {
         println!("正在重建 usage_hourly 小时归档缓存...");
         if let Err(e) = connection.execute_batch(
             "DELETE FROM usage_hourly;
-             UPDATE collect_offset SET cursor = '0' WHERE kind = 'hourly-rollup';"
+             UPDATE collect_offset SET cursor = '0' WHERE kind = 'hourly-rollup';",
         ) {
             eprintln!("[warn] 重置 hourly 缓存失败: {e}");
         } else {

@@ -10,7 +10,7 @@ use std::path::Path;
 pub struct CloudflareConfig {
     pub account_id: Option<String>,
     pub api_token: Option<String>,
-    pub plan: String, // "paid" | "free"
+    pub plan: String,            // "paid" | "free"
     pub billing_day: Option<u8>, // 1..=31, e.g. 22
 }
 
@@ -99,7 +99,7 @@ impl CloudflareQuotas {
                 kv_write_operations: 30_000.0,         // 1k/day * 30
                 kv_storage_bytes: 1_000_000_000.0,     // 1 GB
                 analytics_engine_points: 1_000_000.0,
-                observability_events: 6_000_000.0,     // 200k/day * 30
+                observability_events: 6_000_000.0, // 200k/day * 30
             }
         } else {
             Self {
@@ -114,7 +114,7 @@ impl CloudflareQuotas {
                 r2_storage_bytes: 10_000_000_000.0,    // 10 GB included ($0.015/GB-mo thereafter)
                 kv_read_operations: 10_000_000.0,      // 10M included ($0.50/M thereafter)
                 kv_write_operations: 1_000_000.0,      // 1M included ($5.00/M thereafter)
-                kv_storage_bytes: 1_000_000_000.0,      // 1 GB included ($0.50/GB-mo thereafter)
+                kv_storage_bytes: 1_000_000_000.0,     // 1 GB included ($0.50/GB-mo thereafter)
                 analytics_engine_points: 10_000_000.0, // 10M included ($0.25/M thereafter)
                 observability_events: 20_000_000.0,    // 20M events included ($0.60/M thereafter)
             }
@@ -324,10 +324,7 @@ pub fn generate_ascii_card(summary: &CurrentPeriodSummary) -> String {
         } else {
             format!("{:<9}", bar)
         };
-        format!(
-            "│ {:<15}{:<13}{:>6} {:<9}│",
-            label, val_str, pct_str, bar_9
-        )
+        format!("│ {:<15}{:<13}{:>6} {:<9}│", label, val_str, pct_str, bar_9)
     };
 
     let mut lines = Vec::new();
@@ -434,10 +431,18 @@ pub fn calculate_billing_period_with_day(
     let day = now.day() as u8;
 
     let (start_year, start_month, end_year, end_month) = if day >= billing_day {
-        let (ny, nm) = if month == 12 { (year + 1, 1) } else { (year, month + 1) };
+        let (ny, nm) = if month == 12 {
+            (year + 1, 1)
+        } else {
+            (year, month + 1)
+        };
         (year, month, ny, nm)
     } else {
-        let (py, pm) = if month == 1 { (year - 1, 12) } else { (year, month - 1) };
+        let (py, pm) = if month == 1 {
+            (year - 1, 12)
+        } else {
+            (year, month - 1)
+        };
         (py, pm, year, month)
     };
 
@@ -563,12 +568,17 @@ pub fn fetch_storage_details(
 
     // 1. D1 databases & sizes
     let d1_url = format!("https://api.cloudflare.com/client/v4/accounts/{account_id}/d1/database");
-    if let Ok(resp) = client.get(&d1_url).header("Authorization", format!("Bearer {api_token}")).send() {
+    if let Ok(resp) = client
+        .get(&d1_url)
+        .header("Authorization", format!("Bearer {api_token}"))
+        .send()
+    {
         if let Ok(json) = resp.json::<serde_json::Value>() {
             if let Some(arr) = json.get("result").and_then(|r| r.as_array()) {
                 details.d1_databases_count = arr.len() as u64;
                 for db in arr {
-                    details.d1_total_bytes += db.get("file_size").and_then(|s| s.as_u64()).unwrap_or(0);
+                    details.d1_total_bytes +=
+                        db.get("file_size").and_then(|s| s.as_u64()).unwrap_or(0);
                 }
             }
         }
@@ -576,21 +586,35 @@ pub fn fetch_storage_details(
 
     // 2. R2 buckets & usage
     let r2_url = format!("https://api.cloudflare.com/client/v4/accounts/{account_id}/r2/buckets");
-    if let Ok(resp) = client.get(&r2_url).header("Authorization", format!("Bearer {api_token}")).send() {
+    if let Ok(resp) = client
+        .get(&r2_url)
+        .header("Authorization", format!("Bearer {api_token}"))
+        .send()
+    {
         if let Ok(json) = resp.json::<serde_json::Value>() {
-            if let Some(arr) = json.get("result").and_then(|r| r.get("buckets")).and_then(|b| b.as_array()) {
+            if let Some(arr) = json
+                .get("result")
+                .and_then(|r| r.get("buckets"))
+                .and_then(|b| b.as_array())
+            {
                 details.r2_buckets_count = arr.len() as u64;
                 for bucket in arr {
                     if let Some(name) = bucket.get("name").and_then(|n| n.as_str()) {
                         let usage_url = format!("https://api.cloudflare.com/client/v4/accounts/{account_id}/r2/buckets/{name}/usage");
-                        if let Ok(u_resp) = client.get(&usage_url).header("Authorization", format!("Bearer {api_token}")).send() {
+                        if let Ok(u_resp) = client
+                            .get(&usage_url)
+                            .header("Authorization", format!("Bearer {api_token}"))
+                            .send()
+                        {
                             if let Ok(u_json) = u_resp.json::<serde_json::Value>() {
                                 if let Some(res) = u_json.get("result") {
-                                    let p_size = res.get("payloadSize")
+                                    let p_size = res
+                                        .get("payloadSize")
                                         .and_then(|s| s.as_str())
                                         .and_then(|s| s.parse::<u64>().ok())
                                         .unwrap_or(0);
-                                    let o_count = res.get("objectCount")
+                                    let o_count = res
+                                        .get("objectCount")
                                         .and_then(|s| s.as_str())
                                         .and_then(|s| s.parse::<u64>().ok())
                                         .unwrap_or(0);
@@ -606,8 +630,13 @@ pub fn fetch_storage_details(
     }
 
     // 3. KV namespaces
-    let kv_url = format!("https://api.cloudflare.com/client/v4/accounts/{account_id}/storage/kv/namespaces");
-    if let Ok(resp) = client.get(&kv_url).header("Authorization", format!("Bearer {api_token}")).send() {
+    let kv_url =
+        format!("https://api.cloudflare.com/client/v4/accounts/{account_id}/storage/kv/namespaces");
+    if let Ok(resp) = client
+        .get(&kv_url)
+        .header("Authorization", format!("Bearer {api_token}"))
+        .send()
+    {
         if let Ok(json) = resp.json::<serde_json::Value>() {
             if let Some(arr) = json.get("result").and_then(|r| r.as_array()) {
                 details.kv_namespaces_count = arr.len() as u64;
@@ -616,10 +645,19 @@ pub fn fetch_storage_details(
     }
 
     // 4. Workers scripts (deployed Workers count)
-    let workers_url = format!("https://api.cloudflare.com/client/v4/accounts/{account_id}/workers/scripts");
-    if let Ok(resp) = client.get(&workers_url).header("Authorization", format!("Bearer {api_token}")).send() {
+    let workers_url =
+        format!("https://api.cloudflare.com/client/v4/accounts/{account_id}/workers/scripts");
+    if let Ok(resp) = client
+        .get(&workers_url)
+        .header("Authorization", format!("Bearer {api_token}"))
+        .send()
+    {
         if let Ok(json) = resp.json::<serde_json::Value>() {
-            if let Some(total) = json.get("result_info").and_then(|info| info.get("total_count")).and_then(|c| c.as_u64()) {
+            if let Some(total) = json
+                .get("result_info")
+                .and_then(|info| info.get("total_count"))
+                .and_then(|c| c.as_u64())
+            {
                 details.workers_scripts_count = total;
             } else if let Some(arr) = json.get("result").and_then(|r| r.as_array()) {
                 details.workers_scripts_count = arr.len() as u64;
@@ -684,10 +722,12 @@ pub fn fetch_observability_events(
         .json()
         .map_err(|e| format!("Observability 查询响应解析失败：{e}"))?;
 
-    let rejected = !status.is_success()
-        || parsed.get("success").and_then(|v| v.as_bool()) == Some(false);
+    let rejected =
+        !status.is_success() || parsed.get("success").and_then(|v| v.as_bool()) == Some(false);
     if rejected {
-        let message = parsed["errors"][0]["message"].as_str().unwrap_or("未知错误");
+        let message = parsed["errors"][0]["message"]
+            .as_str()
+            .unwrap_or("未知错误");
         return Err(format!("Observability 查询被拒绝（{status}）：{message}"));
     }
 
@@ -966,7 +1006,9 @@ query AccountAnalytics($accountTag: String!, $start: Time!, $end: Time!, $startD
 
     // KV 存储是时点量：固定回看 31 天保留期内的最新快照。不能绑定周期起点——
     // 周期刚开始时，最新快照（可能滞后一天）会落在周期之前而查不到。
-    let kv_start = (Utc::now() - chrono::Duration::days(30)).format("%Y-%m-%d").to_string();
+    let kv_start = (Utc::now() - chrono::Duration::days(30))
+        .format("%Y-%m-%d")
+        .to_string();
 
     let variables = serde_json::json!({
         "accountTag": account_id,
@@ -1030,7 +1072,13 @@ query AccountAnalytics($accountTag: String!, $start: Time!, $end: Time!, $startD
         .data
         .and_then(|d| d.viewer)
         .and_then(|v| v.accounts)
-        .and_then(|mut a| if !a.is_empty() { Some(a.remove(0)) } else { None });
+        .and_then(|mut a| {
+            if !a.is_empty() {
+                Some(a.remove(0))
+            } else {
+                None
+            }
+        });
 
     let Some(node) = node else {
         return Ok(analytics);
@@ -1055,9 +1103,24 @@ query AccountAnalytics($accountTag: String!, $start: Time!, $end: Time!, $startD
                     let req = sum.requests.unwrap_or(0);
                     let err = sum.errors.unwrap_or(0);
                     let cpu = sum.cpu_time_us.unwrap_or(0);
-                    analytics.daily_records.push((date.clone(), "workers".into(), "requests".into(), req as f64));
-                    analytics.daily_records.push((date.clone(), "workers".into(), "errors".into(), err as f64));
-                    analytics.daily_records.push((date, "workers".into(), "cpu_time_us".into(), cpu as f64));
+                    analytics.daily_records.push((
+                        date.clone(),
+                        "workers".into(),
+                        "requests".into(),
+                        req as f64,
+                    ));
+                    analytics.daily_records.push((
+                        date.clone(),
+                        "workers".into(),
+                        "errors".into(),
+                        err as f64,
+                    ));
+                    analytics.daily_records.push((
+                        date,
+                        "workers".into(),
+                        "cpu_time_us".into(),
+                        cpu as f64,
+                    ));
                 }
             }
         }
@@ -1082,8 +1145,18 @@ query AccountAnalytics($accountTag: String!, $start: Time!, $end: Time!, $startD
                 if let Some(date) = dim.date {
                     let r = sum.rows_read.unwrap_or(0);
                     let w = sum.rows_written.unwrap_or(0);
-                    analytics.daily_records.push((date.clone(), "d1".into(), "rows_read".into(), r as f64));
-                    analytics.daily_records.push((date, "d1".into(), "rows_written".into(), w as f64));
+                    analytics.daily_records.push((
+                        date.clone(),
+                        "d1".into(),
+                        "rows_read".into(),
+                        r as f64,
+                    ));
+                    analytics.daily_records.push((
+                        date,
+                        "d1".into(),
+                        "rows_written".into(),
+                        w as f64,
+                    ));
                 }
             }
         }
@@ -1126,7 +1199,9 @@ query AccountAnalytics($accountTag: String!, $start: Time!, $end: Time!, $startD
             }
         }
         for (date, ops) in billable_by_date {
-            analytics.daily_records.push((date, "r2".into(), "operations".into(), ops as f64));
+            analytics
+                .daily_records
+                .push((date, "r2".into(), "operations".into(), ops as f64));
         }
     }
 
@@ -1163,7 +1238,9 @@ query AccountAnalytics($accountTag: String!, $start: Time!, $end: Time!, $startD
             Some(latest) => Some(
                 items
                     .iter()
-                    .filter(|i| i.dimensions.as_ref().and_then(|d| d.date.as_deref()) == Some(latest))
+                    .filter(|i| {
+                        i.dimensions.as_ref().and_then(|d| d.date.as_deref()) == Some(latest)
+                    })
                     .filter_map(|i| i.max.as_ref().and_then(|m| m.byte_count))
                     .sum(),
             ),
@@ -1223,10 +1300,12 @@ pub fn query_monthly_history(
 
     for row in rows.flatten() {
         let (month, service, metric, val) = row;
-        let entry = months_map.entry(month.clone()).or_insert_with(|| MonthlyUsage {
-            month,
-            ..Default::default()
-        });
+        let entry = months_map
+            .entry(month.clone())
+            .or_insert_with(|| MonthlyUsage {
+                month,
+                ..Default::default()
+            });
         match (service.as_str(), metric.as_str()) {
             ("workers", "requests") => entry.workers_requests = val.round() as u64,
             ("workers", "cpu_time_us") => entry.workers_cpu_time_us = val.round() as u64,
@@ -1403,7 +1482,11 @@ pub fn build_current_period_summary(
         formatted_quota: "无错误额度".into(),
         formatted_remaining: format!("{:.2}% 成功率", (100.0 - err_pct).max(0.0)),
         unit: "次".into(),
-        status: if err_pct > 1.0 { "warning".into() } else { "normal".into() },
+        status: if err_pct > 1.0 {
+            "warning".into()
+        } else {
+            "normal".into()
+        },
         progress_bar: "".into(),
     };
 
@@ -1556,7 +1639,6 @@ pub fn build_current_period_summary(
         },
     };
 
-
     CurrentPeriodSummary {
         workers_requests: workers_requests_item,
         workers_cpu_time: workers_cpu_time_item,
@@ -1635,7 +1717,13 @@ pub fn report(
         .build()
         .map_err(|e| format!("HTTP 客户端初始化失败：{e}"))?;
 
-    let period = fetch_billing_period(&client, account_id, api_token, config.billing_day, Utc::now());
+    let period = fetch_billing_period(
+        &client,
+        account_id,
+        api_token,
+        config.billing_day,
+        Utc::now(),
+    );
     let storage = fetch_storage_details(&client, account_id, api_token);
 
     match query_analytics(&client, account_id, api_token, &period) {
@@ -1833,11 +1921,36 @@ mod tests {
         let mut conn = crate::db::open(db_path).unwrap();
 
         let records = vec![
-            ("2026-03-01".to_string(), "workers".to_string(), "requests".to_string(), 1000.0),
-            ("2026-03-01".to_string(), "workers".to_string(), "cpu_time_us".to_string(), 5000.0),
-            ("2026-03-02".to_string(), "workers".to_string(), "requests".to_string(), 2000.0),
-            ("2026-03-02".to_string(), "d1".to_string(), "rows_read".to_string(), 30000.0),
-            ("2026-03-02".to_string(), "r2".to_string(), "operations".to_string(), 500.0),
+            (
+                "2026-03-01".to_string(),
+                "workers".to_string(),
+                "requests".to_string(),
+                1000.0,
+            ),
+            (
+                "2026-03-01".to_string(),
+                "workers".to_string(),
+                "cpu_time_us".to_string(),
+                5000.0,
+            ),
+            (
+                "2026-03-02".to_string(),
+                "workers".to_string(),
+                "requests".to_string(),
+                2000.0,
+            ),
+            (
+                "2026-03-02".to_string(),
+                "d1".to_string(),
+                "rows_read".to_string(),
+                30000.0,
+            ),
+            (
+                "2026-03-02".to_string(),
+                "r2".to_string(),
+                "operations".to_string(),
+                500.0,
+            ),
         ];
 
         persist_daily_metrics(&mut conn, "acc1", &records, 123456789).unwrap();
@@ -1899,16 +2012,36 @@ mod tests {
         let mut conn = crate::db::open(db_path).unwrap();
 
         let records = vec![
-            ("2026-03-01".to_string(), "workers".to_string(), "requests".to_string(), 1500000.0),
-            ("2026-03-01".to_string(), "d1".to_string(), "rows_read".to_string(), 4000000000.0),
+            (
+                "2026-03-01".to_string(),
+                "workers".to_string(),
+                "requests".to_string(),
+                1500000.0,
+            ),
+            (
+                "2026-03-01".to_string(),
+                "d1".to_string(),
+                "rows_read".to_string(),
+                4000000000.0,
+            ),
         ];
         persist_daily_metrics(&mut conn, "acc_test", &records, 1000).unwrap();
         let monthly1 = query_monthly_history(&conn, "acc_test").unwrap();
         assert_eq!(monthly1[0].workers_requests, 1500000);
 
         let records_update = vec![
-            ("2026-03-01".to_string(), "workers".to_string(), "requests".to_string(), 1600000.0),
-            ("2026-03-01".to_string(), "d1".to_string(), "rows_read".to_string(), 4500000000.0),
+            (
+                "2026-03-01".to_string(),
+                "workers".to_string(),
+                "requests".to_string(),
+                1600000.0,
+            ),
+            (
+                "2026-03-01".to_string(),
+                "d1".to_string(),
+                "rows_read".to_string(),
+                4500000000.0,
+            ),
         ];
         persist_daily_metrics(&mut conn, "acc_test", &records_update, 2000).unwrap();
         let monthly2 = query_monthly_history(&conn, "acc_test").unwrap();
@@ -1925,9 +2058,24 @@ mod tests {
                 &quotas,
                 11_864,
                 146_093_003,
-                0, 0, 0, 0, 0, 0, 0, 0,
-                0, 0, 0, 0, 0, 0, 0, None,
-                0, 0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                None,
+                0,
+                0,
                 events,
                 7,
             )
@@ -1941,7 +2089,10 @@ mod tests {
             collected.observability_events.formatted_value,
             collected.workers_requests.formatted_value
         );
-        assert!(collected.observability_events.formatted_value.ends_with('K'));
+        assert!(collected
+            .observability_events
+            .formatted_value
+            .ends_with('K'));
 
         // 采集失败：不显示任何数字，更不能拿请求数顶替。
         let missing = base(None);
@@ -2014,14 +2165,7 @@ mod tests {
         let quotas = CloudflareQuotas::for_plan("paid");
         let base = |kv: Option<u64>| {
             build_current_period_summary(
-                &quotas,
-                1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-                0, 0, 0, 0, 0, 0,
-                kv,
-                0,
-                0,
-                None,
-                1,
+                &quotas, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, kv, 0, 0, None, 1,
             )
         };
 
@@ -2050,10 +2194,26 @@ mod tests {
 
         let free_summary = build_current_period_summary(
             &free_quotas,
-            1000, 10000, 0,
-            100, 10, 1, 1, 1024, 1,
-            10, 10, 20, 1024, 1, 1,
-            10, 1, None, 1, 10,
+            1000,
+            10000,
+            0,
+            100,
+            10,
+            1,
+            1,
+            1024,
+            1,
+            10,
+            10,
+            20,
+            1024,
+            1,
+            1,
+            10,
+            1,
+            None,
+            1,
+            10,
             None,
             5, // 5 scripts deployed
         );
@@ -2066,10 +2226,26 @@ mod tests {
 
         let paid_summary = build_current_period_summary(
             &paid_quotas,
-            1000, 10000, 0,
-            100, 10, 1, 1, 1024, 1,
-            10, 10, 20, 1024, 1, 1,
-            10, 1, None, 1, 10,
+            1000,
+            10000,
+            0,
+            100,
+            10,
+            1,
+            1,
+            1024,
+            1,
+            10,
+            10,
+            20,
+            1024,
+            1,
+            1,
+            10,
+            1,
+            None,
+            1,
+            10,
             None,
             25, // 25 scripts deployed
         );

@@ -105,13 +105,14 @@ pub fn load(path: &Path, month_param: Option<&str>) -> Result<HourlyReport, Stri
     };
     let last_day_of_month = next_month.pred_opt().unwrap();
 
-    let latest_day = if start_of_month.year() == today.year() && start_of_month.month() == today.month() {
-        today
-    } else if start_of_month > today {
-        start_of_month
-    } else {
-        last_day_of_month
-    };
+    let latest_day =
+        if start_of_month.year() == today.year() && start_of_month.month() == today.month() {
+            today
+        } else if start_of_month > today {
+            start_of_month
+        } else {
+            last_day_of_month
+        };
 
     let mut hourly_map: HashMap<(String, u8), (i64, i64, i64, i64, Option<f64>, i64)> =
         HashMap::new();

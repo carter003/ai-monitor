@@ -1,9 +1,9 @@
 # 全局 Codex CLI 升级报告
 
-本补丁基于 OpenAI Codex 的 `rust-v0.173.0`，提交 `fcff6f6317b59220fa4a928b10c8f75cc706960d`（0.172.0 的补丁原样适用，未作修改）。它适用于当前 Linux 用户在各目录启动的原生交互式 CLI。
+本补丁基于 OpenAI Codex 的 `rust-v0.174.0`，提交 `2d42293d1d32079068f1e4ed8aa70fdbf146ec01`。0.173.0 的补丁不能原样应用：`prepare_fresh_session` 改为消费 `load_new_session_config` 的三元组并通过 `start_thread_with_environment` 启动线程，`start_fresh_session` 与退出路径的上下文也发生变化，已按新实现迁移。它适用于当前 Linux 用户在各目录启动的原生交互式 CLI。
 
 - 手动执行 `/clear` 或 `/clear 名称` 时，TUI 将当前线程实际生效的模型和推理强度交给新线程。数据只来自触发命令的会话。`/new` 和批准计划时的“清空并执行”继续使用原有流程。Cloud 线程的启动设置由服务端决定。
-- 用 `/plan` 或模式切换键进入 Plan 时保留当前模型。Plan 的推理强度继续按原有配置解析。在 Plan 中手动清空会继承清空时生效的强度。官方 0.172.0 和 0.173.0 实测已有相同行为（内置 Plan 预设不带模型），这部分补丁不再起作用，下次升级时从补丁中移除，见“0.173.0 本机验收”。
+- 用 `/plan` 或模式切换键进入 Plan 时保留当前模型。Plan 的推理强度继续按原有配置解析。在 Plan 中手动清空会继承清空时生效的强度。0.174.0 已删除这部分补丁：上游 `models-manager/src/collaboration_mode_presets.rs` 的内置 Plan 预设 `model: None`，`list_collaboration_modes` 只返回这些内置预设，因此 TUI 的 Plan 掩码不带模型，`apply_mask` 保留当前模型。补丁只保留回归用例 `entering_plan_keeps_selected_model_with_builtin_preset`（使用真实内置预设，不再人为改写目录），并同时运行上游用例 `mode_switch_surfaces_reasoning_change_notification_when_model_stays_same` 作为等价性证据。
 - 在 Herdr 环境中运行时（`HERDR_ENV=1` 且 `HERDR_PANE_ID`/`HERDR_SOCKET_PATH` 非空），TUI 在会话启动、切换、模型变更及退出时以自身面板环境异步触发 `$CODEX_HOME/herdr-tps-hook`（并在连接共享 `app-server-daemon` 时同步触发 `$CODEX_HOME/herdr-agent-state.sh session`），解决共享 daemon 进程不携带各 TUI 面板环境变量导致侧栏 `$model`/`$tps` 与会话绑定缺失的问题。
 
 `/clear` 和 Herdr 同步都需要编译。不编译的替代做法是在 Herdr 面板中用 `--no-daemon` 启动，让原生 `SessionStart`/`SessionEnd` hook 拿到面板环境；实测可行，但每个面板的 TUI 约 203 MiB，连接共享 daemon 时为 35–79 MiB，因此不采用。
@@ -41,12 +41,13 @@ cargo test --release --locked -p codex-cli -p codex-tui --lib --test update --no
 RUST_MIN_STACK=33554432 cargo test --release --locked -p codex-cli -p codex-tui --lib -- \
   app::herdr_tps::tests \
   replacement_uses_server_defaults_and_preserves_explicit_launch_settings \
-  entering_plan_keeps_selected_model_over_catalog_preset
+  entering_plan_keeps_selected_model_with_builtin_preset \
+  mode_switch_surfaces_reasoning_change_notification_when_model_stays_same
 ```
 
 发布用的 `codex` 与测试共用一套 feature：和单独 `cargo build -p codex-cli` 相比，只有 `predicates`、`similar` 多启用了几项 feature，二进制 SHA-256 因此不同。验收记录以实际安装的二进制为准。
 
-4. **安装并验收全局入口。** 确认 `codex_tui` 的测试输出里 `app::herdr_tps::tests` 的 3 项、`replacement_uses_server_defaults_and_preserves_explicit_launch_settings` 和 `entering_plan_keeps_selected_model_over_catalog_preset` 共 5 项都实际运行并通过（`codex_cli` 运行 0 项属正常），再在同一目录执行以下命令。然后从全局入口新开两个会话，按文末的双会话场景核对清空后首个用户请求及 Plan 切换，记录新 tag、提交、补丁和二进制 SHA-256。
+4. **安装并验收全局入口。** 确认 `codex_tui` 的测试输出里 `app::herdr_tps::tests` 的 3 项、`replacement_uses_server_defaults_and_preserves_explicit_launch_settings`、`entering_plan_keeps_selected_model_with_builtin_preset` 和上游的 `mode_switch_surfaces_reasoning_change_notification_when_model_stays_same` 共 6 项都实际运行并通过（`codex_cli` 运行 0 项属正常），再在同一目录执行以下命令。然后从全局入口新开两个会话，按文末的双会话场景核对清空后首个用户请求及 Plan 切换，记录新 tag、提交、补丁和二进制 SHA-256。
 
 ```sh
 package=$("$integration/install.sh" target/release/codex)
@@ -60,10 +61,9 @@ sha256sum "$integration/local-fixes.patch" "$package/bin/codex"
 | 位置 | 维护内容 |
 | --- | --- |
 | [local-fixes.patch](local-fixes.patch) | 仓库中可迁移的 Rust 源码和回归用例。以下源码路径相对于上游 `codex-rs/tui/src/`。 |
-| `app/session_lifecycle.rs` | `start_fresh_session` 识别手动清空；`prepare_fresh_session` 在创建线程前，将当前会话的模型和有效推理强度写入本次请求配置。 |
-| `chatwidget/settings.rs` | `set_collaboration_mask_from_user_action` 在用户进入 Plan 时沿用当前模型，推理强度交给既有 Plan 配置解析。 |
+| `app/session_lifecycle.rs` | `start_fresh_session` 识别手动清空；`prepare_fresh_session` 在创建线程前，把当前会话的模型和有效推理强度写入 `StartupLaunchChoices`（0.174 起 `thread/start` 的 `model` 与 `config.model_reasoning_effort` 来自 launch choices，只改 `Config` 不再生效）并同步到 `Config`。 |
 | `app.rs`、`app/herdr_tps.rs`、`app/startup.rs` | Herdr 面板下由 TUI 进程直接触发 `$CODEX_HOME/herdr-tps-hook`（启动/切换/模型变更/退出）及非内嵌模式下的 `$CODEX_HOME/herdr-agent-state.sh session`。 |
-| `app/tests/new_session_tests.rs`、`chatwidget/tests/plan_mode.rs`、`app/herdr_tps.rs` | 分别验证 `thread/start` 实际参数、Plan 预设模型保留及 Herdr 同步快照/去重行为。 |
+| `app/tests/new_session_tests.rs`、`chatwidget/tests/plan_mode.rs`、`app/herdr_tps.rs` | 分别验证 `thread/start` 实际参数（含 `/clear` 保留模型与推理强度）、内置 Plan 预设下模型保留及 Herdr 同步快照/去重行为。 |
 | [install.sh](install.sh)、[launch](launch) | 安装器校验版本和产物哈希并切换全局入口；启动器按官方基线选择可执行文件，并把 `codex update` 交给官方程序。 |
 
 ## 全局入口与回滚
@@ -83,6 +83,37 @@ readlink -f ~/.codex/packages/standalone/current/bin/codex
 ```sh
 ln -sfnT "$HOME/.codex/packages/standalone/current/bin/codex" "$HOME/.local/bin/codex"
 ```
+
+## 0.174.0 本机验收
+
+2026-12-05 `codex update` 将官方基线从 0.173.0 升到 0.174.0（`~/.codex/packages/standalone/current` → `0.174.0-x86_64-unknown-linux-musl`）。补丁迁移到 `rust-v0.174.0`（`2d42293d1d32079068f1e4ed8aa70fdbf146ec01`）后重新导出，一次编译并通过 6 项回归（`codex_tui` 运行 6 项，`codex_cli` 0 项），用 `install.sh` 安装。
+
+迁移要点：
+
+- `prepare_fresh_session` 现在拿 `load_new_session_config` 的 `(Config, LocalSettings, StartupLaunchChoices)`，并通过 `start_thread_with_environment` 启动线程；`thread/start` 的 `model` 与 `config.model_reasoning_effort` 来自 `LaunchOverrides::for_launch(choices)`。只改 `Config` 的旧写法在 0.174 不再生效（回归用例的 `clear` 分支会得到 `null`），因此补丁同时写 `choices.model`/`choices.effort` 与 `Config`。
+- Plan 保留模型的实现已删除，只保留使用真实内置预设的回归用例，见上文。
+
+实机验收用隔离 `CODEX_HOME` + 本机 mock Responses 服务（记录每个回合的 `model` 与 `reasoning.effort`），在 PTY 中驱动真实 TUI。`/model` 会把选择写回 `config.toml`，所以模型切换不能区分补丁与官方；判别项是 Plan 的有效推理强度（内置 Plan 预设 `medium`，配置为 `low`）。
+
+| 步骤 | 官方 0.174.0 | 补丁版 0.174.0 |
+| --- | --- | --- |
+| 默认模式回合 | mock-model-a / low | mock-model-a / low |
+| Shift+Tab 进入 Plan 后回合 | mock-model-a / medium | mock-model-a / medium |
+| 在 Plan 中 `/clear` 后首个请求 | mock-model-a / low | mock-model-a / medium |
+| 继续 `/clear fresh`（仍在 Plan） | mock-model-a / low | mock-model-a / medium |
+
+补丁版在 Plan 中手动清空后继承清空时生效的强度，官方回到配置值，确认 `/clear` 补丁仍然需要。模型保留由回归用例在 `thread/start` 参数上断言（`clear` 分支期望 `current-thread-model` / `medium`）。
+
+Herdr 同步用带 `HERDR_ENV=1`、`HERDR_PANE_ID`、`HERDR_SOCKET_PATH` 的隔离环境验证，两种模式都触发：
+
+- 内嵌模式（`--no-daemon`）：`herdr-tps-hook start` 与退出时的 `herdr-tps-hook end` 各一次，payload 带 `session_id`、`transcript_path`、`model`。
+- 连接已安装的 managed `app-server-daemon`：`herdr-tps-hook start` 与 `herdr-agent-state.sh session` 都以面板环境（`pane-42`）触发。
+
+已知限制（0.173.0 及更早同样存在，不是本次引入）：在**全新** `CODEX_HOME`（没有已安装的 managed daemon 包）下，补丁版 GNU 二进制无法自行安装 managed daemon 包——`app-server-daemon/src/prepare_install.rs` 要求 `codex-package.json` 的 `target` 与运行可执行文件的平台一致，而安装包沿用官方 musl 清单，报 “the CLI package does not match this platform or executable”。已有 managed daemon（如本机 `~/.codex/packages/app-server-daemon/current`）时正常，否则用 `--no-daemon`。
+
+0.173.0 记录的已知问题仍未修复：`/clear` 之后 `herdr-agent-state.sh` 的输入没有 `source` 字段，Herdr 的 `agent_session` 不会换绑到新会话。
+
+补丁 SHA-256 为 `82fbbd7e681a4eaee384c31f32cd0004af484653f7e50a0fbf8dc8f098e5d23b`。本机 Linux GNU 可执行文件 SHA-256 为 `2738d738f75357021d9b68beb195f7a2d7afc910fdd945d6d4eebea1f0214268`，安装在 `~/.codex/packages/standalone/releases/.local-patches/0.174.0-x86_64-unknown-linux-musl-2738d738…/`。
 
 ## 0.173.0 本机验收
 

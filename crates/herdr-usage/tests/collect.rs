@@ -1102,7 +1102,10 @@ fn codex_token_usage_record_is_collected_and_ignores_duplicate_token_count() {
     let tc_dup1 = r#"{"timestamp":"2026-10-30T10:00:06.000Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":5000,"cached_input_tokens":1000,"output_tokens":300,"total_tokens":5300},"last_token_usage":{"input_tokens":5000,"cached_input_tokens":1000,"output_tokens":300,"total_tokens":5300}}}}"#;
     let tc_dup2 = r#"{"timestamp":"2026-10-30T10:00:10.000Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":5000,"cached_input_tokens":1000,"output_tokens":300,"total_tokens":5300},"last_token_usage":{"input_tokens":5000,"cached_input_tokens":1000,"output_tokens":300,"total_tokens":5300}}}}"#;
 
-    fixture.append(&codex_file, &format!("{turn}\n{ur}\n{tc_dup1}\n{tc_dup2}\n"));
+    fixture.append(
+        &codex_file,
+        &format!("{turn}\n{ur}\n{tc_dup1}\n{tc_dup2}\n"),
+    );
 
     let report = collector.run_round(&mut connection, 2_000).unwrap();
     // Exactly 1 event inserted (the token_usage_record), both duplicate token_counts ignored!
@@ -1125,7 +1128,10 @@ fn codex_token_usage_record_is_collected_and_ignores_duplicate_token_count() {
 fn agy_and_agy2_transcripts_are_collected_priced_and_backfilled() {
     let fixture = Fixture::new("agy-both");
     let agy_logs = fixture.paths.agy.join("conv-agy-1/.system_generated/logs");
-    let agy2_logs = fixture.paths.agy2.join("conv-agy2-1/.system_generated/logs");
+    let agy2_logs = fixture
+        .paths
+        .agy2
+        .join("conv-agy2-1/.system_generated/logs");
     fs::create_dir_all(&agy_logs).unwrap();
     fs::create_dir_all(&agy2_logs).unwrap();
 
@@ -1162,12 +1168,22 @@ fn agy_and_agy2_transcripts_are_collected_priced_and_backfilled() {
     // Subsequent live round sees no duplicate inserts, then picks up appended
     // Claude + Checkpoint lines and a brand-new live conversation file.
     let mut collector = sources::Collector::new(fixture.paths.clone());
-    assert_eq!(collector.run_round(&mut connection, 1_000).unwrap().inserted, 0);
+    assert_eq!(
+        collector
+            .run_round(&mut connection, 1_000)
+            .unwrap()
+            .inserted,
+        0
+    );
 
     fixture.append(&agy2_file, &format!("{turn_claude}\n{checkpoint}\n"));
     let new_conv_logs = fixture.paths.agy.join("conv-agy-2/.system_generated/logs");
     fs::create_dir_all(&new_conv_logs).unwrap();
-    fs::write(new_conv_logs.join("transcript.jsonl"), format!("{turn_agy}\n")).unwrap();
+    fs::write(
+        new_conv_logs.join("transcript.jsonl"),
+        format!("{turn_agy}\n"),
+    )
+    .unwrap();
 
     let report = collector.run_round(&mut connection, 2_000).unwrap();
     assert_eq!(report.inserted, 3);

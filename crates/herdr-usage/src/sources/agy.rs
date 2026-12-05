@@ -59,11 +59,7 @@ pub fn transcript_files(brain_root: &Path) -> Vec<PathBuf> {
     };
     let mut files: Vec<PathBuf> = entries
         .filter_map(Result::ok)
-        .map(|entry| {
-            entry
-                .path()
-                .join(".system_generated/logs/transcript.jsonl")
-        })
+        .map(|entry| entry.path().join(".system_generated/logs/transcript.jsonl"))
         .filter(|path| path.is_file())
         .collect();
     files.sort();
@@ -124,8 +120,9 @@ fn normalize_claude_version(model: &str) -> String {
     let Some((head, major)) = prefix.rsplit_once('-') else {
         return model.to_owned();
     };
-    let is_short_digits =
-        |part: &str| !part.is_empty() && part.len() <= 2 && part.bytes().all(|b| b.is_ascii_digit());
+    let is_short_digits = |part: &str| {
+        !part.is_empty() && part.len() <= 2 && part.bytes().all(|b| b.is_ascii_digit())
+    };
     if is_short_digits(major) && is_short_digits(minor) {
         format!("{head}-{major}.{minor}")
     } else {
@@ -328,10 +325,19 @@ mod tests {
     #[test]
     fn normalizes_effort_suffixes_and_claude_versions() {
         assert_eq!(normalize_model("gemini-4-neon-high"), "gemini-4-neon");
-        assert_eq!(normalize_model("gemini-4-hydrogen-xhigh"), "gemini-4-hydrogen");
-        assert_eq!(normalize_model("gemini-3.8-flash-medium"), "gemini-3.8-flash");
+        assert_eq!(
+            normalize_model("gemini-4-hydrogen-xhigh"),
+            "gemini-4-hydrogen"
+        );
+        assert_eq!(
+            normalize_model("gemini-3.8-flash-medium"),
+            "gemini-3.8-flash"
+        );
         assert_eq!(normalize_model("gemini-3.8-flash-low"), "gemini-3.8-flash");
-        assert_eq!(normalize_model("gemini-4-carbon-minimal"), "gemini-4-carbon");
+        assert_eq!(
+            normalize_model("gemini-4-carbon-minimal"),
+            "gemini-4-carbon"
+        );
         assert_eq!(normalize_model("claude-opus-5-5-high"), "claude-opus-5.5");
         assert_eq!(normalize_model("claude-opus-5-5-medium"), "claude-opus-5.5");
         assert_eq!(normalize_model("claude-sonnet-5-high"), "claude-sonnet-5");
@@ -368,7 +374,9 @@ mod tests {
         let mut state = AgyState::new();
         let path = transcript_path("/home/u/.gemini", "89e981b9-4210-402c-87a1-10ce5fa6961c");
         assert_eq!(
-            state.parse_line(&path, &tail_line(PLANNER_TURN_1, 0), AGY_PRIMARY).len(),
+            state
+                .parse_line(&path, &tail_line(PLANNER_TURN_1, 0), AGY_PRIMARY)
+                .len(),
             1
         );
         let events = state.parse_line(&path, &tail_line(CHECKPOINT, 500), AGY_PRIMARY);
@@ -401,8 +409,14 @@ mod tests {
         let user_line = br#"{"step_index":0,"source":"USER","type":"USER_INPUT","status":"DONE","created_at":"2026-11-26T14:41:52Z","content":"hi"}"#;
         let zero_line = br#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-11-26T14:41:52Z","model":"gemini-4-neon-high","input_tokens":0,"cache_read_tokens":0,"output_tokens":0}"#;
         let running_line = br#"{"step_index":2,"source":"MODEL","type":"PLANNER_RESPONSE","status":"RUNNING","created_at":"2026-11-26T14:41:52Z","model":"gemini-4-neon-high","input_tokens":100,"cache_read_tokens":0,"output_tokens":10}"#;
-        assert!(state.parse_line(&path, &tail_line(user_line, 0), AGY_PRIMARY).is_empty());
-        assert!(state.parse_line(&path, &tail_line(zero_line, 100), AGY_PRIMARY).is_empty());
-        assert!(state.parse_line(&path, &tail_line(running_line, 200), AGY_PRIMARY).is_empty());
+        assert!(state
+            .parse_line(&path, &tail_line(user_line, 0), AGY_PRIMARY)
+            .is_empty());
+        assert!(state
+            .parse_line(&path, &tail_line(zero_line, 100), AGY_PRIMARY)
+            .is_empty());
+        assert!(state
+            .parse_line(&path, &tail_line(running_line, 200), AGY_PRIMARY)
+            .is_empty());
     }
 }

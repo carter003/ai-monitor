@@ -192,7 +192,8 @@ fn single_credential_survives_reconcile_but_sticky_cache_is_not_evidence() {
     assert_eq!(single[0].0, "request");
     assert!(single[0].1.as_deref().unwrap().starts_with("api_key:"));
     assert_eq!(single[0].2.as_deref(), Some("single_credential"));
-    sources::backfill_omp_api_key_timeline(&mut f.usage, std::slice::from_ref(&f.paths.omp)).unwrap();
+    sources::backfill_omp_api_key_timeline(&mut f.usage, std::slice::from_ref(&f.paths.omp))
+        .unwrap();
     assert_eq!(accounts(&f.usage), single);
 
     f.usage.execute("UPDATE usage_event SET account_key='guessed',account_label='guessed',account_source='sticky_cache'",[]).unwrap();

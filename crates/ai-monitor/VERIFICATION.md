@@ -1,5 +1,22 @@
 # 验证记录
 
+## AGY 后台额度查询禁止交互式登录（2026-12-05）
+
+- 根因：AGY/AGY2 的定时 `/usage` 在登录续期失败后进入交互式 OAuth。`BROWSER=/bin/false`
+  只覆盖读取该变量的启动器；WSL 的 `/usr/bin/xdg-open` 不读取它，直接调用
+  `rundll32.exe url.dll,FileProtocolHandler`，因此仍会打开 Windows 默认浏览器。
+- 修复：额度查询进程使用独立 PATH 前缀（`~/.cache/ai-monitor/no-browser`），把
+  `xdg-open`、`wslview`、`rundll32.exe`、`cmd.exe`、`powershell.exe`、常见浏览器等全部指向
+  立即 `exit 1` 的桩；同时保留 `BROWSER=/bin/false`、移除 `ANTIGRAVITY_BROWSER` 与图形会话变量。
+  CLI 输出交互式登录 URL 时，监视 stderr 立即结束整个进程组，返回
+  「登录已失效 · 请在终端重新登录」，不再等待 60 秒回调超时。
+- 回归：新增「查询不能启动浏览器」（核对 PATH 首位桩、`BROWSER`、无 `DISPLAY`）和
+  「交互式登录被中止为认证失败」（桩打印登录提示并在 5 秒内返回 auth 错误）。
+  完整 `cargo test -p ai-monitor --locked` 通过（174 库测试 + 1 main + 4 终端集成，1 项联网测试忽略）；
+  库 Clippy `--no-deps -D warnings` 与 `cargo fmt --check` 通过。
+- 实机：用真实 `agy-real`、隔离配置目录和相同 PATH 桩运行 `/usage`，8.9 秒成功返回
+  Gemini 周额度，浏览器桩调用 0 次。
+
 ## 0.7.1
 
 日期：2026-11-26，本机 Linux x86_64（WSL2）。

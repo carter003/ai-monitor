@@ -108,7 +108,10 @@ fn metric_values_are_centered_inside_each_card() {
             .unwrap();
         let left = value_start - start - 1;
         let right = end - value_start - columns(value);
-        assert!(left.abs_diff(right) <= 1, "value={value}, left={left}, right={right}");
+        assert!(
+            left.abs_diff(right) <= 1,
+            "value={value}, left={left}, right={right}"
+        );
     }
 }
 
