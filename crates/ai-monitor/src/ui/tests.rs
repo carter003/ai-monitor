@@ -1,5 +1,8 @@
 use super::*;
-use crate::model::{Bucketed, Card, FetchError, Meter, ModelUsage, Source, UsageTotal};
+use crate::{
+    model::{Card, FetchError, Meter, ModelUsage, Source, UsageTotal},
+    remote::{RemoteStatus, RemoteView},
+};
 use ratatui::{Terminal, backend::TestBackend, buffer::Buffer};
 use std::time::{Duration, Instant};
 fn draw(
@@ -16,12 +19,36 @@ fn draw(
         states,
         usage,
         &crate::network::NetworkState::new(false, Duration::from_secs(10)),
+        &remote_fixture(),
         view,
         now,
     );
 }
 
-fn buffer_text(buffer: &Buffer) -> String {
+/// A connected second host, so layout tests see the panel the operator sees.
+fn remote_fixture() -> RemoteView {
+    let mut view = RemoteView::new("debian-test".into(), true);
+    view.apply(crate::remote::RemoteUpdate::Sample(Box::new(SystemStats {
+        cpu: Some(12.5),
+        cores: vec![20., 4., 9., 3.],
+        memory_used: (4.8 * 1_073_741_824.) as u64,
+        memory_total: (15.4 * 1_073_741_824.) as u64,
+        swap_used: (2.2 * 1_073_741_824.) as u64,
+        swap_total: (16.0 * 1_073_741_824.) as u64,
+        disk_used: (12.3 * 1_073_741_824.) as u64,
+        disk_total: (50.0 * 1_073_741_824.) as u64,
+        network_rx_per_sec: Some(19.2 * 1024.),
+        network_tx_per_sec: Some(8.3 * 1024.),
+        disk_read_per_sec: Some(0.),
+        disk_write_per_sec: Some(0.),
+        load: "1.13  1.15  1.16".into(),
+        cpu_history: [12.5, 3., 8., 40., 6., 2.].into_iter().collect(),
+        error: None,
+    })));
+    view
+}
+
+pub(super) fn buffer_text(buffer: &Buffer) -> String {
     (0..buffer.area.height)
         .map(|y| {
             let mut row = String::new();
@@ -58,14 +85,16 @@ fn sample_usage() -> UsageStats {
                 cost: Some(3.5),
             })
             .collect(),
-        hours: Bucketed {
-            buckets: vec![1_000_000; 96],
-            costs: vec![0.1; 96],
-        },
-        month: Bucketed {
-            buckets: vec![1_000_000; 124],
-            costs: vec![0.1; 124],
-        },
+        month_models: (0..10)
+            .map(|index| ModelUsage {
+                model: format!("provider/model-{index:02}"),
+                input_total: (10 - index) * 100_000_000,
+                cache_read: 0,
+                output: 0,
+                reasoning: 0,
+                cost: Some(12.34 + index as f64),
+            })
+            .collect(),
         day_total: UsageTotal {
             tokens: 1_400_000,
             cost: 1.25,
@@ -292,74 +321,275 @@ fn a_missing_database_says_so_instead_of_showing_zeros() {
 #[test]
 fn the_total_survives_a_short_pane_without_a_double_frame() {
     let (text, _) = render(&sample_usage(), 80, 13);
-    assert!(text.contains("历史累计"), "{text}");
+    assert!(text.contains("累计"), "{text}");
     assert!(text.contains("126.3B"), "{text}");
-    assert!(text.contains("$318.6"), "{text}");
     assert!(!text.contains('╔') && !text.contains('╚'));
+    assert!(!text.contains("历史累计"), "{text}");
+    // The money column needs a wider pane than 80 columns can spare.
+    let (wide, _) = render(&sample_usage(), 140, 13);
+    assert!(wide.contains("126.3B") && wide.contains("$318.6"), "{wide}");
 }
 
 #[test]
-fn the_panels_identify_local_usage_and_cloud_remaining_separately() {
+fn the_lower_region_stays_fixed_when_the_quota_list_scrolls() {
+    let usage = sample_usage();
+    let states: Vec<_> = (0..30)
+        .map(|_| SourceState::new(Source::Go, Duration::from_secs(60)))
+        .collect();
+    let network = crate::network::NetworkState::new(true, Duration::from_secs(10));
+    let right = Rect::new(sidebar_width(160), 0, 160 - sidebar_width(160), 49);
+    let needed = token_panel_lines(
+        &usage,
+        Rect::new(right.x + 1, right.y + 1, right.width - 2, u16::MAX),
+    )
+    .len() as u16;
+    let (_, bottom) = right_rects(right, needed);
+    let (_, quota_area) = bottom_rects(bottom.expect("lower region"), &network, Instant::now());
+    let quota_area = quota_area.expect("quota panel");
+
+    let mut terminal = Terminal::new(TestBackend::new(160, 50)).unwrap();
+    let mut view = View::default();
+    terminal
+        .draw(|f| {
+            super::draw(
+                f,
+                &SystemStats::default(),
+                &states,
+                &usage,
+                &network,
+                &remote_fixture(),
+                &mut view,
+                100,
+            )
+        })
+        .unwrap();
+    let before = terminal.backend().buffer().clone();
+    view.scroll = usize::MAX;
+    terminal
+        .draw(|f| {
+            super::draw(
+                f,
+                &SystemStats::default(),
+                &states,
+                &usage,
+                &network,
+                &remote_fixture(),
+                &mut view,
+                100,
+            )
+        })
+        .unwrap();
+    let after = terminal.backend().buffer();
+    let mut changed = 0;
+    for y in 0..49 {
+        for x in 0..160 {
+            let inside_quota = x >= quota_area.x
+                && x < quota_area.right()
+                && y >= quota_area.y
+                && y < quota_area.bottom();
+            if inside_quota {
+                changed += usize::from(before[(x, y)] != after[(x, y)]);
+            } else {
+                assert_eq!(before[(x, y)], after[(x, y)], "moved at {x},{y}");
+            }
+        }
+    }
+    assert!(changed > 0, "the quota list did not move");
+    assert!(view.max_scroll > 0);
+}
+
+#[test]
+fn the_panels_identify_local_usage_cloud_remaining_and_the_remote_host() {
     let (text, _) = render(&sample_usage(), 120, 40);
     for label in [
         "系统资源 · 已用",
         "AI 额度 · 剩余",
         "本地消耗 · Token",
         "最近24小时",
-        "今日 Token",
-        "本月 Token",
-        "本月金额",
+        "本月模型 · Token TOP 10",
+        "debian-test · 系统资源 · 已用",
     ] {
         assert!(text.contains(label), "missing {label}: {text}");
+    }
+    // The monthly charts are gone; their titles must not come back.
+    for gone in ["今日 Token", "本月 Token", "本月金额"] {
+        assert!(!text.contains(gone), "unexpected {gone}: {text}");
     }
     assert!(!text.contains("Token (24H)"));
 }
 
 #[test]
-fn the_charts_start_after_content_not_at_forty_percent() {
-    let usage = sample_usage();
-    let short = Rect::new(0, 0, 100, 44);
-    let tall = Rect::new(0, 0, 100, 68);
-    let (a, a_drawn) = token_rects(short, &usage);
-    let (b, b_drawn) = token_rects(tall, &usage);
-    assert!(a_drawn && b_drawn);
-    let expected = token::lines(&usage, 100, usize::MAX).len() as u16 + 1;
-    assert_eq!(a[0].height, expected);
-    assert_eq!(b[0].height, expected);
-    assert_eq!(a[1].y, a[0].bottom());
-    assert_eq!(b[1].y, b[0].bottom());
-    for parts in [a, b] {
-        let smallest = parts[1..].iter().map(|area| area.height).min().unwrap();
-        let largest = parts[1..].iter().map(|area| area.height).max().unwrap();
-        assert!(largest - smallest <= 1);
+fn the_remote_panel_shows_the_second_host_and_its_metrics() {
+    let (text, _) = render(&sample_usage(), 120, 40);
+    for value in [
+        "4 逻辑核",
+        "4.8/15.4 GiB",
+        "2.2/16.0 GiB",
+        "1.13",
+        "CPU 核心",
+        "CPU 趋势",
+    ] {
+        assert!(text.contains(value), "missing {value}: {text}");
     }
-    assert!(b[1].height > a[1].height);
 }
 
 #[test]
-fn charts_stay_fixed_when_the_quota_list_scrolls() {
-    let usage = sample_usage();
-    let mut terminal = Terminal::new(TestBackend::new(160, 50)).unwrap();
+fn a_twelve_row_terminal_keeps_local_cpu_and_memory_visible() {
+    let local = SystemStats {
+        cpu: Some(37.5),
+        memory_used: 3 * 1_073_741_824,
+        memory_total: 8 * 1_073_741_824,
+        ..SystemStats::default()
+    };
+    let mut terminal = Terminal::new(TestBackend::new(120, 12)).unwrap();
     let mut view = View::default();
-    let states: Vec<_> = (0..30)
-        .map(|_| SourceState::new(Source::Go, Duration::from_secs(60)))
-        .collect();
     terminal
-        .draw(|f| draw(f, &SystemStats::default(), &states, &usage, &mut view, 100))
+        .draw(|frame| draw(frame, &local, &[], &UsageStats::default(), &mut view, 100))
         .unwrap();
-    let before = terminal.backend().buffer().clone();
-    view.scroll = usize::MAX;
-    terminal
-        .draw(|f| draw(f, &SystemStats::default(), &states, &usage, &mut view, 100))
-        .unwrap();
-    let after = terminal.backend().buffer();
-    let token_x = sidebar_width(160) + 1;
-    for y in 1..49 {
-        for x in token_x..159 {
-            assert_eq!(before[(x, y)], after[(x, y)]);
-        }
+    let text = buffer_text(terminal.backend().buffer());
+    for value in ["CPU", "37.5%", "MEM", "3.0/8.0 GiB"] {
+        assert!(text.contains(value), "missing local {value}: {text}");
     }
-    assert!(view.max_scroll > 0);
+    assert!(!text.contains("debian-test"), "{text}");
+}
+
+#[test]
+fn remote_space_is_reserved_only_after_all_local_metric_rows_fit() {
+    let local = SystemStats {
+        cpu: Some(37.5),
+        cores: vec![0.; 192],
+        memory_used: 3 * 1_073_741_824,
+        memory_total: 8 * 1_073_741_824,
+        load: "0.42  0.43  0.44".into(),
+        ..SystemStats::default()
+    };
+    for height in [12, 16, 17, 18, 24] {
+        let mut terminal = Terminal::new(TestBackend::new(120, height)).unwrap();
+        let mut view = View::default();
+        terminal
+            .draw(|frame| draw(frame, &local, &[], &UsageStats::default(), &mut view, 100))
+            .unwrap();
+        let (local_area, remote_area) =
+            left_rects(Rect::new(0, 0, sidebar_width(120), height - 1), 192);
+        let text = buffer_text(terminal.backend().buffer());
+        let local_text = text
+            .lines()
+            .take(local_area.height as usize)
+            .collect::<Vec<_>>()
+            .join("\n");
+        for value in [
+            "CPU",
+            "37.5%",
+            "MEM",
+            "3.0/8.0 GiB",
+            "SWP",
+            "NET",
+            "DSK",
+            "0.42",
+        ] {
+            assert!(
+                local_text.contains(value),
+                "height {height} missing {value}: {local_text}"
+            );
+        }
+        assert_eq!(remote_area.is_some(), height >= 18, "height {height}");
+    }
+}
+
+#[test]
+fn an_unconfigured_remote_host_says_how_to_enable_it() {
+    let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
+    let mut view = View::default();
+    let remote = RemoteView::new(String::new(), false);
+    terminal
+        .draw(|frame| {
+            super::draw(
+                frame,
+                &SystemStats::default(),
+                &[],
+                &sample_usage(),
+                &crate::network::NetworkState::new(false, Duration::from_secs(10)),
+                &remote,
+                &mut view,
+                100,
+            )
+        })
+        .unwrap();
+    let text = buffer_text(terminal.backend().buffer());
+    assert!(text.contains("未配置"), "{text}");
+    assert!(text.contains("remote_ssh_target"), "{text}");
+}
+
+#[test]
+fn a_failed_remote_host_keeps_its_last_numbers_and_says_why() {
+    let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
+    let mut view = View::default();
+    let mut remote = remote_fixture();
+    remote.apply(crate::remote::RemoteUpdate::Status(RemoteStatus::Failed(
+        "SSH：Permission denied".into(),
+    )));
+    terminal
+        .draw(|frame| {
+            super::draw(
+                frame,
+                &SystemStats::default(),
+                &[],
+                &sample_usage(),
+                &crate::network::NetworkState::new(false, Duration::from_secs(10)),
+                &remote,
+                &mut view,
+                100,
+            )
+        })
+        .unwrap();
+    let text = buffer_text(terminal.backend().buffer());
+    assert!(text.contains("连接失败"), "{text}");
+    assert!(text.contains("Permission denied"), "{text}");
+    assert!(text.contains("4.8/15.4 GiB"), "{text}");
+}
+
+#[test]
+fn the_layout_splits_system_left_and_ai_right() {
+    let mut terminal = Terminal::new(TestBackend::new(115, 48)).unwrap();
+    let mut view = View::default();
+    terminal
+        .draw(|frame| {
+            super::draw(
+                frame,
+                &SystemStats::default(),
+                &[],
+                &sample_usage(),
+                &crate::network::NetworkState::new(true, Duration::from_secs(10)),
+                &remote_fixture(),
+                &mut view,
+                100,
+            )
+        })
+        .unwrap();
+    let text = buffer_text(terminal.backend().buffer());
+    for label in [
+        "系统资源 · 已用",
+        "debian-test · 系统资源 · 已用",
+        "本地消耗 · Token",
+        "AI 线路",
+        "AI 额度 · 剩余",
+        "硬盘",
+    ] {
+        assert!(text.contains(label), "missing {label}: {text}");
+    }
+    // Both model tables come from the same renderer, so both keep every column.
+    assert_eq!(text.matches("IN(缓存)").count(), 2, "{text}");
+    assert_eq!(text.matches("THINK").count(), 2, "{text}");
+    // The five periods share a single row.
+    let rows: Vec<_> = text.lines().collect();
+    let summary = rows
+        .iter()
+        .find(|row| row.contains("当日"))
+        .unwrap_or_else(|| panic!("no summary row: {text}"));
+    for label in ["当日", "本周", "本月", "累计", "平均"] {
+        assert!(summary.contains(label), "missing {label}: {summary}");
+    }
+    assert_eq!(rows.iter().filter(|row| row.contains("当日")).count(), 1);
 }
 
 #[test]
@@ -433,29 +663,6 @@ fn truncate_and_padding_support_wide_and_combining_characters() {
     assert_eq!(truncate("智谱-GLM", 4), "智…");
     assert_eq!(columns("e\u{301}"), 1);
     assert!(columns(&truncate("智谱-e\u{301}-GLM", 8)) <= 8);
-}
-
-#[test]
-fn short_panes_show_as_many_readable_charts_as_fit() {
-    let usage = sample_usage();
-    let height = token::lines(&usage, 100, usize::MAX).len() as u16;
-    for count in 0..=3u16 {
-        let (parts, drawn) = token_rects(
-            Rect::new(0, 0, 100, height + 1 + count * token::MIN_CHART_HEIGHT),
-            &usage,
-        );
-        assert_eq!(drawn, count > 0);
-        assert_eq!(
-            parts[1..]
-                .iter()
-                .filter(|area| area.height >= token::MIN_CHART_HEIGHT)
-                .count(),
-            count as usize
-        );
-        if count > 0 {
-            assert_eq!(parts[0].height, height + 1);
-        }
-    }
 }
 
 #[test]

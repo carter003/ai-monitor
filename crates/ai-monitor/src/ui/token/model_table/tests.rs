@@ -82,17 +82,17 @@ fn right_edge(row: &str, value: &str) -> usize {
 }
 
 #[test]
-fn names_have_no_provider_and_at_most_25_characters() {
+fn names_have_no_provider_and_at_most_14_characters() {
     assert_eq!(model_name("openai/gpt-6-astra", 100), "gpt-6-astra");
     assert_eq!(model_name("gateway/vendor/gpt-6-astra", 100), "gpt-6-astra");
     let long = "muse-spark-1.3-contributor-free";
     assert_eq!(
         model_name(long, 100),
-        long.chars().take(25).collect::<String>()
+        long.chars().take(14).collect::<String>()
     );
     assert_eq!(
         model_name(&format!("provider/{}", "é".repeat(30)), 100),
-        "é".repeat(25)
+        "é".repeat(14)
     );
     for name in [
         "供应商/深度求索模型名称测试-very-long-model-name",
@@ -101,8 +101,8 @@ fn names_have_no_provider_and_at_most_25_characters() {
         for width in 0..=100 {
             let display = model_name(name, width);
             assert!(!display.contains('/'));
-            assert!(display.chars().count() <= 25);
-            assert!(columns(&display) <= width.min(25));
+            assert!(display.chars().count() <= 14);
+            assert!(columns(&display) <= width.min(14));
         }
     }
 }
@@ -159,7 +159,7 @@ fn ordinals_are_separate_aligned_and_do_not_consume_the_name_limit() {
         );
     }
     let longest = model_name(&models[4].model, NAME_MAX);
-    assert_eq!(longest.chars().count(), 25);
+    assert_eq!(longest.chars().count(), 14);
     assert!(rows[5].spans.iter().any(|span| span.content == longest));
     for width in 25..=240 {
         let rows = model_table(&models, width, 6);
@@ -216,16 +216,42 @@ fn zero_unknown_and_unpriced_values_do_not_turn_into_fake_zero_costs_or_rates() 
 #[test]
 fn narrowing_hides_details_before_squeezing_names_and_never_changes_row_count() {
     let models = sample_models();
-    let full = model_table(&models, 100, 6);
-    assert!(full[0].to_string().contains("THINK"));
-    let compact = model_table(&models, 66, 6);
-    let header = compact[0].to_string();
-    assert!(!header.contains("THINK") && !header.contains("缓存"));
-    assert!(header.contains("IN") && header.contains("OUT"));
-    let narrow = model_table(&models, 46, 6);
-    let header = narrow[0].to_string();
-    assert!(header.contains("COST") && header.contains("合计"));
-    assert!(!header.contains("IN") && !header.contains("OUT"));
+    for width in 63..=240 {
+        let header = model_table(&models, width, 6)[0].to_string();
+        assert!(header.contains("THINK"), "width={width}: {header}");
+        assert!(header.contains("IN(缓存)"), "width={width}: {header}");
+        assert!(header.contains("OUT"), "width={width}: {header}");
+    }
+    for width in 55..=62 {
+        let header = model_table(&models, width, 6)[0].to_string();
+        assert!(!header.contains("THINK"), "width={width}: {header}");
+        assert!(header.contains("IN(缓存)"), "width={width}: {header}");
+    }
+    for width in 47..=54 {
+        let header = model_table(&models, width, 6)[0].to_string();
+        assert!(!header.contains("THINK"), "width={width}: {header}");
+        assert!(
+            header.contains("IN") && !header.contains("IN(缓存)"),
+            "width={width}: {header}"
+        );
+        assert!(header.contains("OUT"), "width={width}: {header}");
+    }
+    for width in 39..=46 {
+        let header = model_table(&models, width, 6)[0].to_string();
+        assert!(!header.contains("OUT"), "width={width}: {header}");
+        assert!(header.contains("IN"), "width={width}: {header}");
+    }
+    for width in 31..=38 {
+        let header = model_table(&models, width, 6)[0].to_string();
+        assert!(
+            header.contains("COST") && header.contains("合计"),
+            "width={width}: {header}"
+        );
+        assert!(
+            !header.contains("IN") && !header.contains("OUT"),
+            "width={width}: {header}"
+        );
+    }
     for width in 1..=240 {
         let rows = model_table(&models, width, 6);
         assert_eq!(rows.len(), 7, "width={width}");
@@ -336,7 +362,7 @@ fn export_real_model_table_terminal_fixtures() {
     fs::create_dir_all(&output).unwrap();
     // Synthetic fixtures resembling the requested screenshot, not account data.
     let models = sample_models();
-    for width in [100u16, 83, 66, 46] {
+    for width in [100u16, 83, 67, 55, 46] {
         let height = 8;
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
         terminal

@@ -1,5 +1,23 @@
 # 验证记录
 
+## 0.8.0 右栏下半改为本月 TOP10 + 远端主机资源（2026-12-06）
+
+- 变更：删除三张柱状图及两张分桶聚合查询（`Bucketed`／`Bucket`／`days_in_month` 一并移除，
+  `usage_event` 每次刷新少两次全表分组扫描）；本月模型排行保留并固定 TOP 10；空出区域新增
+  `remote_ssh_target` 指向主机的系统资源面板，版式复用 `resources::draw_body`。
+- 远端采集：单条常驻 SSH 流，远端只用 shell 内建、采样零 fork；本机线程按间隔写换行驱动，
+  只传 `/proc/stat` 的 `cpu*` 行与 9 个 `/proc/meminfo` 键；速率以远端 `/proc/uptime` 为基准。
+- 回归：`cargo test -p ai-monitor --offline` 通过（165 库测试 + 1 main + 4 终端集成，1 项联网测试忽略）；
+  `cargo clippy -p ai-monitor --all-targets --no-deps` 仅剩 `main.rs` 既有的
+  `default_constructed_unit_structs`；`cargo fmt --check` 通过。新增覆盖：文本快照与本机读取走同一
+  解析器、标记倒退不出速率、记录分帧／截断／缺段、排行十行、退避上限、下半区不与内容重叠、
+  窄窗格堆叠、未配置与连接失败文案。
+- 实机（`debian-test`，192.168.31.238）：160×48 窗格内远端面板显示 4 逻辑核、4.8/15.4 GiB、
+  3.4/15.7 GiB、NET／DSK 速率、负载与逐核、CPU 趋势，本月排行十行；20 秒 10 次采样共 20.2 KB
+  （约 2 KB/次），远端 `sh` 的 CPU 时间在 `ps` 中为 `00:00:00`，本地 ssh 同样为 `00:00:00`；
+  ai-monitor 稳态 CPU 由 2.2% 变为 2.3%（单核）。`q` 退出与 `SIGKILL` 后本地 ssh 与远端 shell 均无残留。
+- 失败路径：目标不可解析时面板显示「连接失败」与 ssh 原始原因，22 秒内只发起 3 次连接（2/4/8 秒退避）。
+
 ## AGY 后台额度查询禁止交互式登录（2026-12-05）
 
 - 根因：AGY/AGY2 的定时 `/usage` 在登录续期失败后进入交互式 OAuth。`BROWSER=/bin/false`

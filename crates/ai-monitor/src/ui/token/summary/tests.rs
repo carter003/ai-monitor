@@ -1,6 +1,6 @@
 use super::*;
 use crate::model::{UsageStats, UsageTotal};
-use ratatui::{Terminal, backend::TestBackend, layout::Rect, widgets::Paragraph};
+use ratatui::{Terminal, backend::TestBackend, widgets::Paragraph};
 
 fn usage() -> UsageStats {
     UsageStats {
@@ -40,17 +40,34 @@ fn positions(row: &str, needle: &str) -> Vec<usize> {
 }
 
 #[test]
-fn full_width_uses_five_compact_cards_without_unit_labels() {
+fn a_wide_pane_keeps_all_five_periods_and_their_money_on_one_line() {
     let rows = lines(&usage(), 120);
     let rendered = text(&rows);
-    assert_eq!(rows.len(), CARD_HEIGHT);
-    assert_eq!(rows[0].to_string().matches('╭').count(), 5);
-    for label in ["当日", "本周", "本月", "累计(4天)", "平均"] {
+    assert_eq!(rows.len(), 1, "{rendered}");
+    assert!(!rendered.contains('╭'), "{rendered}");
+    for label in ["当日", "本周", "本月", "累计4天", "平均"] {
         assert_eq!(rendered.matches(label).count(), 1, "{rendered}");
     }
-    assert!(!rendered.contains("TOKENS"));
-    assert!(!rendered.contains("COST"));
-    assert!(!rendered.contains("历史累计"));
+    assert!(
+        rendered.contains("$146") && rendered.contains("$548.8"),
+        "{rendered}"
+    );
+    assert!(!rendered.contains("历史累计"), "{rendered}");
+}
+
+#[test]
+fn a_pane_too_narrow_for_money_drops_only_the_money() {
+    let rows = lines(&usage(), 80);
+    let rendered = text(&rows);
+    assert_eq!(rows.len(), 1, "{rendered}");
+    assert!(!rendered.contains('$'), "{rendered}");
+    for label in ["当日", "本周", "本月", "累计4天", "平均"] {
+        assert_eq!(rendered.matches(label).count(), 1, "{rendered}");
+    }
+    assert!(
+        rendered.contains("1.0B") && rendered.contains("4.2B"),
+        "{rendered}"
+    );
 }
 
 #[test]
@@ -67,52 +84,9 @@ fn zero_running_days_does_not_divide_by_zero() {
     let mut stats = usage();
     stats.running_days = 0;
     let rendered = text(&lines(&stats, 120));
-    assert!(rendered.contains("累计(0天)"));
-    assert!(rendered.contains("平均"));
-    assert!(rendered.contains("$0"));
-}
-
-#[test]
-fn cards_keep_compact_width_and_are_evenly_distributed() {
-    let rows = lines(&usage(), 160);
-    let top = rows[0].to_string();
-    let starts = positions(&top, "╭");
-    let ends = positions(&top, "╮");
-    assert_eq!(starts.len(), 5);
-    let widths: Vec<_> = starts.iter().zip(&ends).map(|(a, b)| b - a + 1).collect();
-    assert!(widths.iter().all(|width| *width == MIN_CARD_WIDTH));
-
-    let distances: Vec<_> = starts.windows(2).map(|pair| pair[1] - pair[0]).collect();
-    let min = distances.iter().copied().min().unwrap();
-    let max = distances.iter().copied().max().unwrap();
-    assert!(max - min <= 1, "starts={starts:?}");
-
-    let left = starts[0];
-    let right = 160 - ends.last().unwrap() - 1;
-    assert!(left.abs_diff(right) <= 1);
-}
-
-#[test]
-fn metric_values_are_centered_inside_each_card() {
-    let rows = lines(&usage(), 120);
-    let top = rows[0].to_string();
-    let token_row = rows[1].to_string();
-    let starts = positions(&top, "╭");
-    let ends = positions(&top, "╮");
-    let values = ["1.0B", "4.2B", "4.2B", "4.2B", "1.1B"];
-
-    for ((start, end), value) in starts.iter().zip(&ends).zip(values) {
-        let value_start = positions(&token_row, value)
-            .into_iter()
-            .find(|position| position > start && position < end)
-            .unwrap();
-        let left = value_start - start - 1;
-        let right = end - value_start - columns(value);
-        assert!(
-            left.abs_diff(right) <= 1,
-            "value={value}, left={left}, right={right}"
-        );
-    }
+    assert!(rendered.contains("累计0天"), "{rendered}");
+    assert!(rendered.contains("平均"), "{rendered}");
+    assert!(rendered.contains("$0"), "{rendered}");
 }
 
 #[test]
@@ -128,20 +102,19 @@ fn every_supported_width_stays_inside_the_terminal() {
 }
 
 #[test]
-fn border_and_value_styles_remain_intact() {
+fn label_token_and_money_styles_remain_intact() {
     let width = 120u16;
     let rows = lines(&usage(), width as usize);
-    let height = rows.len() as u16;
-    let area = Rect::new(0, 0, width, height);
-    let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+    let rendered = rows[0].to_string();
+    let mut terminal = Terminal::new(TestBackend::new(width, 1)).unwrap();
     terminal
-        .draw(|frame| frame.render_widget(Paragraph::new(rows.clone()), area))
+        .draw(|frame| frame.render_widget(Paragraph::new(rows.clone()), frame.area()))
         .unwrap();
     let buffer = terminal.backend().buffer();
-    let token_x = positions(&rows[1].to_string(), "1.0B")[0] as u16;
-    let cost_x = positions(&rows[2].to_string(), "$146")[0] as u16;
-    let token = &buffer[(token_x, 1)];
-    let cost = &buffer[(cost_x, 2)];
+    let label = &buffer[(0, 0)];
+    let token = &buffer[(positions(&rendered, "1.0B")[0] as u16, 0)];
+    let cost = &buffer[(positions(&rendered, "$146")[0] as u16, 0)];
+    assert_eq!(label.fg, MUTED);
     assert_eq!(token.fg, INK);
     assert_eq!(cost.fg, CYAN);
     assert!(token.modifier.contains(Modifier::BOLD));

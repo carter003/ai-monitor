@@ -1,21 +1,15 @@
-//! Compact summary cards for local token usage.
+//! One-line period summary for local token usage. Narrow panes drop the money
+//! column before they wrap, and a wrapped row never splits an item.
 
-use super::{CYAN, GAP, INK, columns, compact, money, truncate};
+use super::{CYAN, INK, MUTED, columns, compact, money, truncate};
 use crate::model::UsageStats;
 use ratatui::{
-    style::{Color, Modifier, Style},
+    style::{Modifier, Style},
     text::{Line, Span},
 };
 
 #[cfg(test)]
 mod tests;
-
-const MIN_CARD_WIDTH: usize = 14;
-const OUTER_PADDING: usize = 1;
-const INNER_PADDING: usize = 1;
-const CARD_HEIGHT: usize = 4;
-const BORDER: Color = Color::Rgb(183, 201, 209);
-const BACKGROUND: Color = Color::White;
 
 #[derive(Clone)]
 struct SummaryItem {
@@ -50,7 +44,7 @@ fn items(usage: &UsageStats) -> [SummaryItem; 5] {
             cost: money(usage.month_total.cost),
         },
         SummaryItem {
-            label: format!("累计({days}天)"),
+            label: format!("累计{days}天"),
             tokens: compact(usage.all_total.tokens),
             cost: money(usage.all_total.cost),
         },
@@ -62,111 +56,137 @@ fn items(usage: &UsageStats) -> [SummaryItem; 5] {
     ]
 }
 
-pub(super) fn lines(usage: &UsageStats, width: usize) -> Vec<Line<'static>> {
-    if width < 18 {
-        return super::summary_lines(usage, width);
+/// Between two items; `muted` renders the separator as a dimmed rule instead
+/// of plain padding.
+#[derive(Clone, Copy)]
+struct Separator {
+    text: &'static str,
+    muted: bool,
+}
+
+const RULE: Separator = Separator {
+    text: " │ ",
+    muted: true,
+};
+const WIDE: Separator = Separator {
+    text: "  ",
+    muted: false,
+};
+const NARROW: Separator = Separator {
+    text: " ",
+    muted: false,
+};
+
+fn item_spans(item: &SummaryItem, with_cost: bool) -> Vec<Span<'static>> {
+    let mut spans = vec![
+        Span::styled(item.label.clone(), Style::default().fg(MUTED)),
+        Span::raw(" "),
+        Span::styled(
+            item.tokens.clone(),
+            Style::default().fg(INK).add_modifier(Modifier::BOLD),
+        ),
+    ];
+    if with_cost {
+        spans.push(Span::raw(" "));
+        spans.push(Span::styled(
+            item.cost.clone(),
+            Style::default().fg(CYAN).add_modifier(Modifier::BOLD),
+        ));
     }
+    spans
+}
 
+fn item_width(item: &SummaryItem, with_cost: bool) -> usize {
+    let base = columns(&item.label) + 1 + columns(&item.tokens);
+    if with_cost {
+        base + 1 + columns(&item.cost)
+    } else {
+        base
+    }
+}
+
+/// One row of whole items, padded out to `width` by widening the separators.
+/// Only a single item wider than the pane can arrive here; it is truncated
+/// whole rather than split.
+fn row(
+    items: &[SummaryItem],
+    with_cost: bool,
+    separator: Separator,
+    width: usize,
+) -> Line<'static> {
+    let gaps = items.len().saturating_sub(1);
+    let used = items
+        .iter()
+        .map(|item| item_width(item, with_cost))
+        .sum::<usize>()
+        + columns(separator.text) * gaps;
+    if used > width {
+        let item = &items[0];
+        let text = if with_cost {
+            format!("{} {} {}", item.label, item.tokens, item.cost)
+        } else {
+            format!("{} {}", item.label, item.tokens)
+        };
+        return Line::from(Span::raw(truncate(&text, width)));
+    }
+    let free = width - used;
+    let extra = free.checked_div(gaps).unwrap_or(0);
+    let remainder = free.checked_rem(gaps).unwrap_or(0);
+    let mut spans = Vec::new();
+    for (index, item) in items.iter().enumerate() {
+        if index > 0 {
+            let pad = extra + usize::from(index - 1 < remainder);
+            spans.push(if separator.muted {
+                let left = 1 + pad / 2;
+                let right = 1 + pad - pad / 2;
+                Span::styled(
+                    format!("{}│{}", " ".repeat(left), " ".repeat(right)),
+                    Style::default().fg(MUTED),
+                )
+            } else {
+                Span::raw(" ".repeat(columns(separator.text) + pad))
+            });
+        }
+        spans.extend(item_spans(item, with_cost));
+    }
+    if gaps == 0 && free > 0 {
+        spans.push(Span::raw(" ".repeat(free)));
+    }
+    Line::from(spans)
+}
+
+pub(super) fn lines(usage: &UsageStats, width: usize) -> Vec<Line<'static>> {
+    if width == 0 {
+        return vec![];
+    }
     let totals = items(usage);
-    let value_width = totals
-        .iter()
-        .map(|item| columns(&item.tokens).max(columns(&item.cost)))
-        .max()
-        .unwrap_or(0);
-    let title_width = totals
-        .iter()
-        .map(|item| columns(&item.label))
-        .max()
-        .unwrap_or(0);
-    let needed = MIN_CARD_WIDTH
-        .max(value_width + INNER_PADDING * 2 + 2)
-        .max(title_width + 5);
-    let available = width.saturating_sub(OUTER_PADDING * 2);
-    let count = [5usize, 3, 2, 1]
-        .into_iter()
-        .find(|count| needed * count + GAP * (count - 1) <= available)
-        .unwrap_or(1);
-    let card_width = needed.min(available.max(1));
-
+    // First form that fits on one line wins: money before padding before wrap.
+    for (with_cost, separator) in [(true, RULE), (true, WIDE), (false, WIDE), (false, NARROW)] {
+        let used = totals
+            .iter()
+            .map(|item| item_width(item, with_cost))
+            .sum::<usize>()
+            + columns(separator.text) * (totals.len() - 1);
+        if used <= width {
+            return vec![row(&totals, with_cost, separator, width)];
+        }
+    }
+    // Greedy wrap of whole items, one space between them.
     let mut result = Vec::new();
-    for group in totals.chunks(count) {
-        if !result.is_empty() {
-            result.push(Line::raw(""));
+    let mut current: Vec<SummaryItem> = Vec::new();
+    let mut used = 0usize;
+    for item in totals {
+        let item_width = item_width(&item, false);
+        if !current.is_empty() && used + 1 + item_width > width {
+            result.push(row(&current, false, NARROW, width));
+            current.clear();
+            used = 0;
         }
-        let cards: Vec<_> = group.iter().map(|item| card(item, card_width)).collect();
-        let slots = group.len();
-        let slot_width = available / slots.max(1);
-        let remainder = available % slots.max(1);
-
-        for row in 0..CARD_HEIGHT {
-            let mut spans = vec![Span::raw(" ".repeat(OUTER_PADDING))];
-            for (column, card) in cards.iter().enumerate() {
-                let this_slot = slot_width + usize::from(column < remainder);
-                let free = this_slot.saturating_sub(card_width);
-                let left = free / 2;
-                let right = free.saturating_sub(left);
-                spans.push(Span::raw(" ".repeat(left)));
-                spans.extend(card[row].spans.clone());
-                spans.push(Span::raw(" ".repeat(right)));
-            }
-            spans.push(Span::raw(
-                " ".repeat(width.saturating_sub(OUTER_PADDING + available)),
-            ));
-            result.push(Line::from(spans));
-        }
+        used += item_width + usize::from(!current.is_empty());
+        current.push(item);
+    }
+    if !current.is_empty() {
+        result.push(row(&current, false, NARROW, width));
     }
     result
-}
-
-fn card(item: &SummaryItem, width: usize) -> [Line<'static>; CARD_HEIGHT] {
-    let border = Style::default().fg(BORDER).bg(BACKGROUND);
-    let title = truncate(&item.label, width.saturating_sub(5));
-    let top = Line::from(vec![
-        Span::styled("╭─ ", border),
-        Span::styled(
-            title.clone(),
-            Style::default()
-                .fg(CYAN)
-                .bg(BACKGROUND)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(
-            format!(
-                " {}╮",
-                "─".repeat(width.saturating_sub(5 + columns(&title)))
-            ),
-            border,
-        ),
-    ]);
-    [
-        top,
-        metric(&item.tokens, width, INK),
-        metric(&item.cost, width, CYAN),
-        Line::from(Span::styled(
-            format!("╰{}╯", "─".repeat(width.saturating_sub(2))),
-            border,
-        )),
-    ]
-}
-
-fn metric(value: &str, width: usize, color: Color) -> Line<'static> {
-    let room = width.saturating_sub(2 + INNER_PADDING * 2);
-    let shown = truncate(value, room);
-    let used = columns(&shown);
-    let body_width = width.saturating_sub(2);
-    let free = body_width.saturating_sub(used);
-    let left = free / 2;
-    let right = free.saturating_sub(left);
-    let border = Style::default().fg(BORDER).bg(BACKGROUND);
-    Line::from(vec![
-        Span::styled(format!("│{}", " ".repeat(left)), border),
-        Span::styled(
-            shown,
-            Style::default()
-                .fg(color)
-                .bg(BACKGROUND)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(format!("{}│", " ".repeat(right)), border),
-    ])
 }

@@ -10,8 +10,10 @@ use ratatui::{
 #[cfg(test)]
 mod tests;
 
-const NAME_MAX: usize = 25;
-const MIN_GAP: usize = 2;
+const NAME_MAX: usize = 14;
+/// The name shrinks to this before any numeric column is dropped.
+const NAME_MIN: usize = 10;
+const MIN_GAP: usize = 1;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Column {
@@ -68,8 +70,8 @@ impl Column {
 }
 
 fn model_name(model: &str, width: usize) -> String {
-    // Match the monthly ranking's provider removal, but use the requested
-    // 25-character cap here rather than that panel's separate 15-byte cap.
+    // Strip the provider, then cap the display name so both tables keep every
+    // numeric column on a 115-column terminal.
     let basename = model.rsplit('/').next().unwrap_or(model);
     let name: String = basename.chars().take(NAME_MAX).collect();
     truncate(&name, width.min(NAME_MAX))
@@ -88,7 +90,7 @@ pub(super) fn model_table(models: &[ModelUsage], width: usize, limit: usize) -> 
     let taken = &models[..models.len().min(limit)];
     let padding = usize::from(width >= 6);
     let inner = width - 2 * padding;
-    // The ordinal is a separate slot, not part of the 25-character name.
+    // The ordinal is a separate slot, not part of the capped name.
     // Only hide it in unusably tiny panes where no name would fit beside it.
     let digits = taken.len().to_string().len();
     let rank_width = if inner >= digits + 3 { digits } else { 0 };
@@ -107,15 +109,16 @@ pub(super) fn model_table(models: &[ModelUsage], width: usize, limit: usize) -> 
         slots.iter().map(|(_, width)| width).sum::<usize>() + MIN_GAP * slots.len()
     };
 
-    // Preserve the 25-cell name slot before squeezing it: drop THINK, the
-    // cache suffix, OUT, then IN. COST and total stay together on narrow panes.
+    // Squeeze the name down to NAME_MIN before dropping anything: drop THINK,
+    // the cache suffix, OUT, then IN. COST and total stay together on narrow
+    // panes.
     for optional in [
         Column::Think,
         Column::InputHit,
         Column::Output,
         Column::Input,
     ] {
-        if NAME_MAX + required(&slots) <= inner {
+        if NAME_MIN + required(&slots) <= inner {
             break;
         }
         if optional == Column::InputHit {

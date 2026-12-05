@@ -279,13 +279,84 @@ fn rendering_stays_inside_an_offset_panel() {
 }
 
 #[test]
-fn panel_height_is_bounded_and_reserves_quota_space() {
+fn panel_height_reserves_remote_space_after_local_metrics_fit() {
     assert_eq!(height(39, 48, 12), 20);
-    assert_eq!(height(23, 32, 12), 15);
+    assert_eq!(height(23, 32, 12), 14);
     for body in [0, 1, 8, 12, 23, 39, 69] {
         for count in [0, 1, 12, 192, usize::MAX] {
-            assert!(height(body, 48, count) <= body.saturating_sub(8));
+            let local = height(body, 48, count);
+            assert!(local <= body);
+            assert!(local >= MIN_LOCAL_HEIGHT.min(body));
+            if body >= MIN_LOCAL_HEIGHT + 9 {
+                assert!(local <= body - 9);
+            }
         }
+    }
+}
+
+#[test]
+fn the_remote_panel_adds_a_disk_usage_row() {
+    let stats = SystemStats {
+        disk_used: (12.3 * 1_073_741_824.) as u64,
+        disk_total: 50 * 1_073_741_824,
+        ..fixture()
+    };
+    let mut view = RemoteView::new("debian-test".into(), true);
+    view.apply(crate::remote::RemoteUpdate::Sample(Box::new(stats.clone())));
+    let mut terminal = Terminal::new(TestBackend::new(48, 20)).unwrap();
+    terminal
+        .draw(|frame| draw_remote(frame, frame.area(), &view))
+        .unwrap();
+    let remote = text_of(terminal.backend().buffer());
+    for value in ["硬盘", "12.3/50.0 GiB", "24.6%"] {
+        assert!(remote.contains(value), "missing {value}: {remote}");
+    }
+    // The local panel never shows the disk row.
+    assert!(!text_of(&render(&stats, 48, 20)).contains("硬盘"));
+}
+
+#[test]
+fn the_first_remote_snapshot_shows_metrics_while_cpu_warms_up() {
+    let mut stats = fixture();
+    stats.cpu = None;
+    stats.cores.clear();
+    stats.cpu_history.clear();
+    stats.disk_used = 12 * 1_073_741_824;
+    stats.disk_total = 50 * 1_073_741_824;
+    let mut remote = RemoteView::new("debian-test".into(), true);
+    remote.apply(crate::remote::RemoteUpdate::Sample(Box::new(stats)));
+    let mut terminal = Terminal::new(TestBackend::new(48, 20)).unwrap();
+    terminal
+        .draw(|frame| draw_remote(frame, frame.area(), &remote))
+        .unwrap();
+    let text = text_of(terminal.backend().buffer());
+    for value in ["CPU", "采样中", "6.7/19.5 GiB", "12.0/50.0 GiB", "LOAD"] {
+        assert!(text.contains(value), "missing {value}: {text}");
+    }
+    assert!(!text.contains("正在建立 SSH"), "{text}");
+}
+
+#[test]
+fn a_nine_row_remote_panel_keeps_the_failure_reason_beside_stale_metrics() {
+    let mut remote = RemoteView::new("debian-test".into(), true);
+    remote.apply(crate::remote::RemoteUpdate::Sample(Box::new(fixture())));
+    remote.apply(crate::remote::RemoteUpdate::Status(RemoteStatus::Failed(
+        "SSH: Permission denied".into(),
+    )));
+    let mut terminal = Terminal::new(TestBackend::new(48, 9)).unwrap();
+    terminal
+        .draw(|frame| draw_remote(frame, frame.area(), &remote))
+        .unwrap();
+    let text = text_of(terminal.backend().buffer());
+    for value in [
+        "连接失败",
+        "Permission denied",
+        "CPU",
+        "3.4%",
+        "MEM",
+        "6.7/19.5 GiB",
+    ] {
+        assert!(text.contains(value), "missing {value}: {text}");
     }
 }
 

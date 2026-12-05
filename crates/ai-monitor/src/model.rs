@@ -153,18 +153,6 @@ pub struct UsageTotal {
     pub cost: f64,
 }
 
-/// A histogram whose buckets come from calendar fields, so the caller supplies
-/// the bucket count and the labels rather than a fixed width.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Bucketed {
-    /// One entry per bucket; empty buckets are present as zeros so the bars line
-    /// up with their labels.
-    pub buckets: Vec<u64>,
-    /// Money spent in each bucket, index-aligned with `buckets`. Carried beside
-    /// the tokens so the money chart reuses the same query and buckets.
-    pub costs: Vec<f64>,
-}
-
 /// Everything the token page needs, refreshed on its own slow cadence.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct UsageStats {
@@ -172,11 +160,6 @@ pub struct UsageStats {
     pub models: Vec<ModelUsage>,
     /// Current-month top ten, already ordered by total tokens descending.
     pub month_models: Vec<ModelUsage>,
-    /// Today, cut into quarter hours: 96 buckets, index 0 is 00:00 local.
-    pub hours: Bucketed,
-    /// This month, cut into six-hour blocks: four buckets per day, index 0 is
-    /// the first day at 00:00 local.
-    pub month: Bucketed,
     pub day_total: UsageTotal,
     pub week_total: UsageTotal,
     pub month_total: UsageTotal,

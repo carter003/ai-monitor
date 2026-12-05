@@ -8,7 +8,7 @@
 //! A missing file is not an error to panic on: `SQLITE_OPEN_READ_ONLY` returns
 //! `Err` and the caller degrades to the "not connected" state.
 
-use crate::model::{Bucketed, ModelUsage, UsageStats, UsageTotal};
+use crate::model::{ModelUsage, UsageStats, UsageTotal};
 use chrono::{Datelike, Duration as ChronoDuration, Local, NaiveDate, TimeZone};
 use rusqlite::{Connection, OpenFlags};
 use std::path::Path;
@@ -41,8 +41,6 @@ impl Reader {
         Ok(UsageStats {
             models: self.models(rolling_24h)?,
             month_models: self.models_with_limit(month_start, 10)?,
-            hours: self.buckets(Bucket::QuarterHour, day_start)?,
-            month: self.buckets(Bucket::SixHour, month_start)?,
             day_total: self.total(Some(day_start))?,
             week_total: self.total(Some(week_start))?,
             month_total: self.total(Some(month_start))?,
@@ -156,97 +154,6 @@ impl Reader {
         })?;
         rows.collect()
     }
-
-    /// One histogram, bucketed by a local-time calendar field so a 28-day month
-    /// cannot shift the bars and a quarter hour always lands in its own column.
-    /// Tokens and money come back together, so the two charts over one period
-    /// share a single grouped scan.
-    fn buckets(&self, bucket: Bucket, since_ms: i64) -> rusqlite::Result<Bucketed> {
-        let sql = format!(
-            "SELECT {} AS bucket,
-                    SUM(e.input_total + e.output_total),
-                    SUM(e.cost_usd)
-             FROM usage_event e
-             WHERE e.occurred_at >= ?1
-             GROUP BY bucket",
-            bucket.expression()
-        );
-        let mut statement = self.connection.prepare(&sql)?;
-        let rows = statement.query_map([since_ms], |row| {
-            let index: i64 = row.get(0)?;
-            let tokens: Option<i64> = row.get(1)?;
-            let cost: Option<f64> = row.get(2)?;
-            Ok((
-                index,
-                tokens.unwrap_or(0).max(0) as u64,
-                cost.unwrap_or(0.0),
-            ))
-        })?;
-        let mut buckets = vec![0u64; bucket.len()];
-        let mut costs = vec![0f64; bucket.len()];
-        for row in rows {
-            let (index, tokens, cost) = row?;
-            if let Some(slot) = buckets.get_mut(index.max(0) as usize) {
-                *slot = tokens;
-            }
-            if let Some(slot) = costs.get_mut(index.max(0) as usize) {
-                *slot = cost;
-            }
-        }
-        Ok(Bucketed { buckets, costs })
-    }
-}
-
-/// How a histogram cuts a local-time interval into buckets.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Bucket {
-    /// Today in quarter hours: 96 slots, index 0 is 00:00 local.
-    QuarterHour,
-    /// This month, cut into six-hour blocks: four buckets per day, index 0 is the first
-    /// day at 00:00 local.
-    SixHour,
-}
-
-impl Bucket {
-    /// The SQL expression that maps `occurred_at` (UTC ms) onto a local-time
-    /// bucket index. Computed in SQL so a whole day or month is one grouped
-    /// scan rather than one row fetched per event.
-    fn expression(self) -> &'static str {
-        match self {
-            Self::QuarterHour => concat!(
-                "CAST(strftime('%H', e.occurred_at / 1000, 'unixepoch', 'localtime') AS INTEGER) * 4",
-                " + CAST(strftime('%M', e.occurred_at / 1000, 'unixepoch', 'localtime') AS INTEGER) / 15"
-            ),
-            Self::SixHour => concat!(
-                "(CAST(strftime('%d', e.occurred_at / 1000, 'unixepoch', 'localtime') AS INTEGER) - 1) * 4",
-                " + CAST(strftime('%H', e.occurred_at / 1000, 'unixepoch', 'localtime') AS INTEGER) / 6"
-            ),
-        }
-    }
-
-    /// Bucket count. The month follows the real month length, so February never
-    /// draws a 31st.
-    fn len(self) -> usize {
-        match self {
-            Self::QuarterHour => 96,
-            Self::SixHour => {
-                let now = Local::now();
-                days_in_month(now.year(), now.month()) as usize * 4
-            }
-        }
-    }
-}
-
-pub fn days_in_month(year: i32, month: u32) -> u32 {
-    let (next_year, next_month) = if month == 12 {
-        (year + 1, 1)
-    } else {
-        (year, month + 1)
-    };
-    let start = NaiveDate::from_ymd_opt(year, month, 1).expect("valid start of month");
-    let next =
-        NaiveDate::from_ymd_opt(next_year, next_month, 1).expect("valid start of next month");
-    (next - start).num_days() as u32
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -572,74 +479,6 @@ mod tests {
     }
 
     #[test]
-    fn buckets_cover_the_whole_calendar_and_zero_fill_gaps() {
-        let connection = seeded();
-        let now = Local::now();
-        let day_start = local_midnight(now, Period::Day);
-        insert(
-            &connection,
-            "omp",
-            "1",
-            "m",
-            10,
-            0,
-            1,
-            Some(1.0),
-            now.timestamp_millis(),
-        );
-        let buckets = reader(connection)
-            .buckets(Bucket::QuarterHour, day_start)
-            .expect("buckets");
-        assert_eq!(buckets.buckets.len(), 96, "every quarter hour needs a slot");
-        assert_eq!(buckets.costs.len(), 96, "money shares the token slots");
-        let filled = buckets.buckets.iter().filter(|value| **value > 0).count();
-        assert_eq!(
-            filled, 1,
-            "an absent quarter hour must stay a zero, not shift the row"
-        );
-        let slot = now.hour() as usize * 4 + now.minute() as usize / 15;
-        assert_eq!(buckets.buckets[slot], 11);
-        assert_eq!(
-            buckets.costs[slot], 1.0,
-            "the cost lands in the same bucket"
-        );
-    }
-
-    #[test]
-    fn the_month_histogram_follows_the_real_month_length() {
-        let connection = seeded();
-        let buckets = reader(connection)
-            .buckets(Bucket::SixHour, 0)
-            .expect("buckets");
-        let days = days_in_month(Local::now().year(), Local::now().month()) as usize;
-        assert_eq!(buckets.buckets.len(), days * 4, "four blocks per day");
-        assert_eq!(buckets.costs.len(), days * 4);
-        assert!(buckets.buckets.len() <= 31 * 4);
-    }
-
-    #[test]
-    fn february_has_28_or_29_days_never_31() {
-        assert_eq!(days_in_month(2026, 2), 28);
-        assert_eq!(days_in_month(2028, 2), 29);
-        assert_eq!(days_in_month(2026, 4), 30);
-        assert_eq!(days_in_month(2026, 12), 31);
-    }
-
-    #[test]
-    fn days_in_month_pure_calendar() {
-        assert_eq!(days_in_month(2000, 2), 29);
-        assert_eq!(days_in_month(1900, 2), 28);
-        assert_eq!(days_in_month(2024, 2), 29);
-        assert_eq!(days_in_month(2025, 2), 28);
-        assert_eq!(days_in_month(2026, 12), 31);
-        assert_eq!(days_in_month(2027, 1), 31);
-        let expected = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
-        for (month, &days) in (1..=12).zip(&expected) {
-            assert_eq!(days_in_month(2023, month), days);
-        }
-    }
-
-    #[test]
     fn the_day_boundary_is_local_midnight_not_utc() {
         let now = Local
             .with_ymd_and_hms(2026, 9, 11, 13, 30, 0)
@@ -683,50 +522,6 @@ mod tests {
         let week = Local.timestamp_millis_opt(start).single().expect("valid");
         assert_eq!((week.year(), week.month(), week.day()), (2026, 3, 30));
         assert_eq!(week.hour(), 0);
-    }
-
-    #[test]
-    fn six_hour_buckets_split_a_day_into_four() {
-        let connection = seeded();
-        let now = Local::now();
-        let day = NaiveDate::from_ymd_opt(now.year(), now.month(), 2).expect("day 2");
-        let at = |hour: u32, minute: u32| {
-            Local
-                .from_local_datetime(&day.and_hms_opt(hour, minute, 0).expect("valid time"))
-                .earliest()
-                .expect("valid local time")
-                .timestamp_millis()
-        };
-        insert(
-            &connection,
-            "omp",
-            "a",
-            "m",
-            100,
-            0,
-            50,
-            Some(1.5),
-            at(0, 30),
-        );
-        insert(
-            &connection,
-            "omp",
-            "b",
-            "m",
-            200,
-            0,
-            50,
-            Some(2.5),
-            at(7, 0),
-        );
-        let buckets = reader(connection)
-            .buckets(Bucket::SixHour, local_midnight(now, Period::Month))
-            .expect("buckets");
-        assert_eq!(buckets.buckets[4], 150, "day 2, first block");
-        assert_eq!(buckets.buckets[5], 250, "day 2, second block");
-        assert_eq!(buckets.costs[4], 1.5, "money rides the same block");
-        assert_eq!(buckets.costs[5], 2.5);
-        assert!(buckets.buckets[..4].iter().all(|value| *value == 0));
     }
 
     #[test]

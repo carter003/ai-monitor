@@ -6,7 +6,7 @@ use std::{
 };
 /// 配置文件里出现的键。声明为常量而不是结构体字段：解析器是手写的平面
 /// reader（见 `parse_config`），这个表既驱动解析也充当未知键守卫。
-const KEYS: [&str; 18] = [
+const KEYS: [&str; 23] = [
     "refresh_seconds",
     "network_enabled",
     "network_interval_seconds",
@@ -25,6 +25,11 @@ const KEYS: [&str; 18] = [
     "cloudflare_api_token",
     "cloudflare_plan",
     "cloudflare_billing_day",
+    "remote_ssh_target",
+    "remote_ssh_config",
+    "remote_ssh_command",
+    "remote_label",
+    "remote_interval_seconds",
 ];
 
 #[derive(Default)]
@@ -47,6 +52,11 @@ struct FileConfig {
     cloudflare_api_token: Option<String>,
     cloudflare_plan: Option<String>,
     cloudflare_billing_day: Option<u8>,
+    remote_ssh_target: Option<String>,
+    remote_ssh_config: Option<String>,
+    remote_ssh_command: Option<String>,
+    remote_label: Option<String>,
+    remote_interval_seconds: Option<u64>,
 }
 
 /// 解析扁平的 `key = value` 配置。值是带引号字符串或无符号整数；注释
@@ -89,6 +99,15 @@ fn parse_config(text: &str) -> Result<FileConfig, String> {
                 config.network_interval_seconds = Some(seconds);
             }
 
+            "remote_interval_seconds" => {
+                let seconds = value
+                    .parse()
+                    .map_err(|_| "remote_interval_seconds 必须是整数")?;
+                if !(1..=60).contains(&seconds) {
+                    return Err("remote_interval_seconds 必须在 1 到 60 之间".into());
+                }
+                config.remote_interval_seconds = Some(seconds);
+            }
             "web_port" => {
                 config.web_port = Some(
                     unquoted
@@ -125,6 +144,10 @@ fn parse_config(text: &str) -> Result<FileConfig, String> {
                 "cloudflare_account_id" => config.cloudflare_account_id = Some(unquoted.to_owned()),
                 "cloudflare_api_token" => config.cloudflare_api_token = Some(unquoted.to_owned()),
                 "cloudflare_plan" => config.cloudflare_plan = Some(unquoted.to_owned()),
+                "remote_ssh_target" => config.remote_ssh_target = Some(unquoted.to_owned()),
+                "remote_ssh_config" => config.remote_ssh_config = Some(unquoted.to_owned()),
+                "remote_ssh_command" => config.remote_ssh_command = Some(unquoted.to_owned()),
+                "remote_label" => config.remote_label = Some(unquoted.to_owned()),
                 _ => unreachable!("KEYS 与 match 分支一一对应"),
             },
             _ => return Err(format!("{} 的值必须是带引号的字符串", key)),
@@ -152,6 +175,8 @@ pub struct Config {
     pub usage_start: Option<NaiveDate>,
     pub web_port: u16,
     pub cloudflare: herdr_usage::cloudflare::CloudflareConfig,
+    /// 远端主机资源采样；未配置 `remote_ssh_target` 时为 None，面板显示未配置。
+    pub remote: Option<crate::remote::RemoteOptions>,
 }
 
 impl Config {
@@ -171,6 +196,10 @@ impl Config {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => FileConfig::default(),
             Err(_) => return Err(format!("无法读取配置：{}", path.display())),
         };
+        Self::from_file(home, config_root, file)
+    }
+
+    fn from_file(home: PathBuf, config_root: PathBuf, file: FileConfig) -> Result<Self, String> {
         let expand = |value: Option<String>, fallback: PathBuf| {
             value.map(|s| expand_home(&home, &s)).unwrap_or(fallback)
         };
@@ -229,6 +258,20 @@ impl Config {
                 file.cloudflare_plan,
                 file.cloudflare_billing_day,
             ),
+            remote: file
+                .remote_ssh_target
+                .map(|target| crate::remote::RemoteOptions {
+                    ssh: file
+                        .remote_ssh_command
+                        .map(|value| expand_home(&home, &value).to_string_lossy().into_owned())
+                        .unwrap_or_else(|| "ssh".to_owned()),
+                    config: file
+                        .remote_ssh_config
+                        .map(|value| expand_home(&home, &value).to_string_lossy().into_owned()),
+                    label: file.remote_label.unwrap_or_else(|| target.clone()),
+                    target,
+                    interval: Duration::from_secs(file.remote_interval_seconds.unwrap_or(2)),
+                }),
             home,
         })
     }
@@ -276,6 +319,11 @@ cloudflare_account_id = "test_acc"
 cloudflare_api_token = "test_token"
 cloudflare_plan = "paid"
 cloudflare_billing_day = 8
+remote_ssh_target = "erp1123-lan-test"
+remote_ssh_config = "/tmp/ssh_config"
+remote_ssh_command = "/usr/bin/ssh"
+remote_label = "debian-test"
+remote_interval_seconds = 3
 "#;
         let parsed = parse_config(text).expect("all keys declared");
         assert_eq!(parsed.agy_home.as_deref(), Some("/tmp/agy"));
@@ -288,6 +336,42 @@ cloudflare_billing_day = 8
         assert_eq!(parsed.cloudflare_api_token.as_deref(), Some("test_token"));
         assert_eq!(parsed.cloudflare_plan.as_deref(), Some("paid"));
         assert_eq!(parsed.cloudflare_billing_day, Some(8));
+        assert_eq!(
+            parsed.remote_ssh_target.as_deref(),
+            Some("erp1123-lan-test")
+        );
+        assert_eq!(parsed.remote_ssh_config.as_deref(), Some("/tmp/ssh_config"));
+        assert_eq!(parsed.remote_ssh_command.as_deref(), Some("/usr/bin/ssh"));
+        assert_eq!(parsed.remote_label.as_deref(), Some("debian-test"));
+        assert_eq!(parsed.remote_interval_seconds, Some(3));
+    }
+
+    /// A remote host is opt-in: without `remote_ssh_target` nothing is sampled
+    /// and no SSH process is started.
+    #[test]
+    fn remote_sampling_needs_a_target_and_bounds_its_interval() {
+        assert!(
+            parse_config("usage_db = \"/tmp/usage.db\"")
+                .unwrap()
+                .remote_ssh_target
+                .is_none()
+        );
+        for seconds in [1, 2, 60] {
+            assert_eq!(
+                parse_config(&format!(
+                    "remote_ssh_target = \"host\"\nremote_interval_seconds = {seconds}"
+                ))
+                .unwrap()
+                .remote_interval_seconds,
+                Some(seconds)
+            );
+        }
+        for value in ["0", "61", "-1", "oops", "\"2\""] {
+            assert!(
+                parse_config(&format!("remote_interval_seconds = {value}")).is_err(),
+                "{value} must be rejected"
+            );
+        }
     }
 
     #[test]
@@ -310,6 +394,41 @@ cloudflare_billing_day = 8
             expand_home(home, "~/.local/share/herdr/usage.db"),
             Path::new("/home/example/.local/share/herdr/usage.db")
         );
+    }
+
+    #[test]
+    fn remote_ssh_paths_expand_home_and_keep_path_lookup() {
+        for (command, expected) in [
+            ("~/.local/bin/ssh", "/home/example/.local/bin/ssh"),
+            ("ssh", "ssh"),
+            ("/usr/bin/ssh", "/usr/bin/ssh"),
+            ("./bin/ssh", "./bin/ssh"),
+        ] {
+            let parsed = parse_config(&format!(
+                "remote_ssh_target = \"host\"\nremote_ssh_config = \"~/.ssh/config\"\nremote_ssh_command = \"{command}\""
+            ))
+            .unwrap();
+            let config = Config::from_file(
+                PathBuf::from("/home/example"),
+                PathBuf::from("/home/example/.config"),
+                parsed,
+            )
+            .unwrap();
+            let remote = config.remote.unwrap();
+            assert_eq!(remote.config.as_deref(), Some("/home/example/.ssh/config"));
+            assert_eq!(remote.ssh, expected);
+            assert_eq!(remote.target, "host");
+        }
+        let parsed = parse_config("remote_ssh_target = \"host\"").unwrap();
+        let config = Config::from_file(
+            PathBuf::from("/home/example"),
+            PathBuf::from("/home/example/.config"),
+            parsed,
+        )
+        .unwrap();
+        let remote = config.remote.unwrap();
+        assert_eq!(remote.ssh, "ssh");
+        assert!(remote.config.is_none());
     }
 
     #[test]

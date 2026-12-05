@@ -1,6 +1,7 @@
 use ai_monitor::{
     config::Config,
     model::{Source, SourceState, UsageStats},
+    remote::RemoteView,
     system::SystemSampler,
     ui::{self, View},
     worker::{Update, Workers},
@@ -199,11 +200,20 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let refresh = config.refresh;
     let mut network =
         ai_monitor::network::NetworkState::new(config.network_enabled, config.network_interval);
+    let remote_options = config.remote.clone();
     let workers = Workers::start(config);
     let mut states: Vec<_> = Source::ALL
         .into_iter()
         .map(|source| SourceState::new(source, refresh))
         .collect();
+    // Held for the whole session: dropping the handle ends the SSH stream.
+    let remote_handle = remote_options.clone().map(ai_monitor::remote::spawn);
+    let mut remote = RemoteView::new(
+        remote_options
+            .as_ref()
+            .map_or_else(String::new, |options| options.label.clone()),
+        remote_options.is_some(),
+    );
     let mut sampler = SystemSampler::new();
     sampler.sample();
     let mut usage = UsageStats::default();
@@ -231,6 +241,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
             dirty = true;
         }
+        if let Some(handle) = &remote_handle {
+            for update in handle.updates.try_iter() {
+                remote.apply(update);
+                dirty = true;
+            }
+        }
         if tick.elapsed() >= Duration::from_secs(1) {
             sampler.sample();
             tick = Instant::now();
@@ -244,6 +260,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     &states,
                     &usage,
                     &network,
+                    &remote,
                     &mut view,
                     chrono::Utc::now().timestamp(),
                 )

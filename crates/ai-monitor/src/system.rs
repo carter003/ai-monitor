@@ -1,10 +1,11 @@
 use std::{
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
     fs, io,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
-#[derive(Clone, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct SystemStats {
     pub cpu: Option<f64>,
     pub cores: Vec<f64>,
@@ -12,6 +13,9 @@ pub struct SystemStats {
     pub memory_total: u64,
     pub swap_used: u64,
     pub swap_total: u64,
+    /// Root filesystem usage; both stay 0 until a sample carries `df` output.
+    pub disk_used: u64,
+    pub disk_total: u64,
     pub network_rx_per_sec: Option<f64>,
     pub network_tx_per_sec: Option<f64>,
     pub disk_read_per_sec: Option<f64>,
@@ -40,12 +44,48 @@ struct IoCounters {
 
 const BLOCK_DEVICE_CACHE_TTL: Duration = Duration::from_secs(30);
 
-#[derive(Default)]
+/// One `/proc` snapshot as text, from this host or from a remote one.
+///
+/// Keeping the sampler source-agnostic means the local reader and the SSH
+/// stream share every parser, so a remote panel cannot drift from the local
+/// one. `marker_nanos` is monotonic nanoseconds (`Instant` for this host,
+/// `/proc/uptime` for a remote one) and is the only basis for the IO rates, so
+/// network jitter cannot distort them. Nanoseconds keep the difference of two
+/// markers exact in an f64, which seconds would not.
+pub struct ProcSample<'a> {
+    pub stat: &'a str,
+    pub meminfo: &'a str,
+    pub loadavg: &'a str,
+    pub net_route: &'a str,
+    pub net_dev: &'a str,
+    pub diskstats: &'a str,
+    pub devices: &'a HashSet<String>,
+    /// Raw `df -P -k /` output; empty when this sample does not carry it.
+    pub df: &'a str,
+    pub marker_nanos: f64,
+}
+
 pub struct SystemSampler {
     previous: Vec<CpuTicks>,
-    previous_io: Option<(IoCounters, Instant)>,
-    cached_devices: Option<(HashSet<String>, Instant)>,
+    previous_io: Option<IoCounters>,
+    previous_marker: Option<f64>,
+    clock: Instant,
+    /// Shared so a fresh sample reuses the cached set without copying it.
+    cached_devices: Option<(Arc<HashSet<String>>, Instant)>,
     pub stats: SystemStats,
+}
+
+impl Default for SystemSampler {
+    fn default() -> Self {
+        Self {
+            previous: Vec::new(),
+            previous_io: None,
+            previous_marker: None,
+            clock: Instant::now(),
+            cached_devices: None,
+            stats: SystemStats::default(),
+        }
+    }
 }
 
 impl SystemSampler {
@@ -54,14 +94,39 @@ impl SystemSampler {
     }
 
     pub fn sample(&mut self) {
-        match self.read() {
+        match self.read_local() {
             Ok(()) => self.stats.error = None,
             Err(_) => self.stats.error = Some("系统指标读取失败".into()),
         }
     }
 
-    fn read(&mut self) -> io::Result<()> {
-        let current = cpu_ticks(&fs::read_to_string("/proc/stat")?);
+    fn read_local(&mut self) -> io::Result<()> {
+        let marker_nanos = self.clock.elapsed().as_nanos() as f64;
+        let stat = fs::read_to_string("/proc/stat")?;
+        let meminfo = fs::read_to_string("/proc/meminfo")?;
+        let loadavg = fs::read_to_string("/proc/loadavg")?;
+        // Missing IO sources degrade to "no rate", they do not fail the sample.
+        let route = fs::read_to_string("/proc/net/route").unwrap_or_default();
+        let net_dev = fs::read_to_string("/proc/net/dev").unwrap_or_default();
+        let diskstats = fs::read_to_string("/proc/diskstats").unwrap_or_default();
+        let devices = self.block_devices();
+        self.apply(&ProcSample {
+            stat: &stat,
+            meminfo: &meminfo,
+            loadavg: &loadavg,
+            net_route: &route,
+            net_dev: &net_dev,
+            diskstats: &diskstats,
+            devices: &devices,
+            df: "",
+            marker_nanos,
+        })
+    }
+
+    /// Fold one snapshot into `stats`. Deltas need two samples, so the first
+    /// call only establishes the baseline.
+    pub fn apply(&mut self, sample: &ProcSample<'_>) -> io::Result<()> {
+        let current = cpu_ticks(sample.stat);
         let values: Vec<f64> = current
             .iter()
             .zip(&self.previous)
@@ -84,51 +149,74 @@ impl SystemSampler {
             }
         }
         self.previous = current;
-        let (used, total, swap_used, swap_total) = memory(&fs::read_to_string("/proc/meminfo")?);
+        let (used, total, swap_used, swap_total) = memory(sample.meminfo);
         self.stats.memory_used = used;
         self.stats.memory_total = total;
         self.stats.swap_used = swap_used;
         self.stats.swap_total = swap_total;
-        self.stats.load = fs::read_to_string("/proc/loadavg")?
+        self.stats.load = sample
+            .loadavg
             .split_whitespace()
             .take(3)
             .collect::<Vec<_>>()
             .join("  ");
-        self.sample_io();
+        let interface = default_interface(sample.net_route);
+        let counters = IoCounters {
+            network: network_counters(sample.net_dev, interface.as_deref()),
+            disk: disk_counters(sample.diskstats, sample.devices),
+        };
+        self.io_rates(counters, sample.marker_nanos);
+        // A sample without `df` keeps the previous figures instead of blanking
+        // the row; the local reader never carries one.
+        let (used, total) = disk_usage(sample.df);
+        if total > 0 {
+            self.stats.disk_used = used;
+            self.stats.disk_total = total;
+        }
         Ok(())
     }
 
-    fn sample_io(&mut self) {
+    fn block_devices(&mut self) -> Arc<HashSet<String>> {
         let now = Instant::now();
         let is_fresh = self.cached_devices.as_ref().is_some_and(|(_, sampled_at)| {
             now.duration_since(*sampled_at) < BLOCK_DEVICE_CACHE_TTL
         });
         if !is_fresh {
-            let devices = top_level_block_devices("/sys/block");
-            self.cached_devices = Some((devices, now));
+            self.cached_devices = Some((Arc::new(top_level_block_devices("/sys/block")), now));
         }
-        let devices = &self
-            .cached_devices
-            .as_ref()
-            .expect("cached devices populated")
-            .0;
-        self.sample_io_at(io_counters(devices), now);
+        Arc::clone(
+            &self
+                .cached_devices
+                .as_ref()
+                .expect("cached devices populated")
+                .0,
+        )
     }
 
-    fn sample_io_at(&mut self, current: IoCounters, now: Instant) {
-        let (network, disk) = self.previous_io.as_ref().map_or(
-            ((None, None), (None, None)),
-            |(previous, sampled_at)| {
-                let seconds = now.duration_since(*sampled_at).as_secs_f64();
+    fn io_rates(&mut self, current: IoCounters, marker_nanos: f64) {
+        let (network, disk) = match (self.previous_io.as_ref(), self.previous_marker) {
+            (Some(previous), Some(previous_marker)) => {
+                let seconds = (marker_nanos - previous_marker) / 1e9;
                 (
                     device_rates(current.network.as_ref(), previous.network.as_ref(), seconds),
                     device_rates(current.disk.as_ref(), previous.disk.as_ref(), seconds),
                 )
-            },
-        );
+            }
+            _ => ((None, None), (None, None)),
+        };
         (self.stats.network_rx_per_sec, self.stats.network_tx_per_sec) = network;
         (self.stats.disk_read_per_sec, self.stats.disk_write_per_sec) = disk;
-        self.previous_io = Some((current, now));
+        self.previous_io = Some(current);
+        self.previous_marker = Some(marker_nanos);
+    }
+
+    #[cfg(test)]
+    fn sample_io_at(&mut self, current: IoCounters, now: Instant) {
+        let marker_nanos = now
+            .checked_duration_since(self.clock)
+            .unwrap_or_default()
+            .as_nanos() as f64;
+        self.io_rates(current, marker_nanos);
     }
 }
 
@@ -152,17 +240,6 @@ fn device_rates(
             })
     });
     rates.map_or((None, None), |(read, write)| (Some(read), Some(write)))
-}
-
-fn io_counters(devices: &HashSet<String>) -> IoCounters {
-    let route = fs::read_to_string("/proc/net/route").unwrap_or_default();
-    let network = fs::read_to_string("/proc/net/dev")
-        .ok()
-        .and_then(|text| network_counters(&text, default_interface(&route).as_deref()));
-    let disk = fs::read_to_string("/proc/diskstats")
-        .ok()
-        .and_then(|text| disk_counters(&text, devices));
-    IoCounters { network, disk }
 }
 
 fn default_interface(route: &str) -> Option<String> {
@@ -303,9 +380,151 @@ pub fn gib(bytes: u64) -> f64 {
     bytes as f64 / (1024.0 * 1024.0 * 1024.0)
 }
 
+/// `df -P -k /` output: a header line, then one line per filesystem.
+///
+/// Fields are taken from the right so a device name containing spaces cannot
+/// shift the numbers; only the root mount point counts.
+fn disk_usage(text: &str) -> (u64, u64) {
+    text.lines()
+        .filter_map(|line| {
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            if fields.len() < 6 || fields[fields.len() - 1] != "/" {
+                return None;
+            }
+            let total = fields[fields.len() - 5].parse::<u64>().ok()? * 1024;
+            let used = fields[fields.len() - 4].parse::<u64>().ok()? * 1024;
+            (total > 0).then_some((used.min(total), total))
+        })
+        .next()
+        .unwrap_or((0, 0))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The remote panel feeds raw `/proc` text through `apply`; the numbers it
+    /// shows must come out of the same parsers as the local reader's.
+    #[test]
+    fn a_text_snapshot_yields_the_same_metrics_as_the_local_reader() {
+        fn sample<'a>(
+            stat: &'a str,
+            net: &'a str,
+            disk: &'a str,
+            devices: &'a HashSet<String>,
+            marker_nanos: f64,
+        ) -> ProcSample<'a> {
+            ProcSample {
+                stat,
+                meminfo: "MemTotal: 1000 kB\nMemAvailable: 400 kB\nSwapTotal: 100 kB\nSwapFree: 100 kB\n",
+                loadavg: "0.50 0.40 0.30 1/200 1234\n",
+                net_route: "Iface Destination Gateway Flags\neth0 00000000 0100007F 0003\n",
+                net_dev: net,
+                diskstats: disk,
+                devices,
+                df: "",
+                marker_nanos,
+            }
+        }
+        let devices = HashSet::from(["sda".to_owned()]);
+        let mut sampler = SystemSampler::new();
+        sampler
+            .apply(&sample(
+                "cpu 100 0 0 900 0 0 0 0 0 0\ncpu0 50 0 0 450 0 0 0 0 0 0\nintr 1 2 3\n",
+                "h\nh\neth0: 1000 0 0 0 0 0 0 0 2000 0\n",
+                "8 0 sda 1 0 10 0 2 0 20 0 0\n",
+                &devices,
+                10e9,
+            ))
+            .expect("first sample");
+        assert_eq!(sampler.stats.cpu, None, "one sample only baselines");
+        assert_eq!(sampler.stats.network_rx_per_sec, None);
+        sampler
+            .apply(&sample(
+                "cpu 150 0 0 950 0 0 0 0 0 0\ncpu0 60 0 0 460 0 0 0 0 0 0\n",
+                "h\nh\neth0: 3000 0 0 0 0 0 0 0 4000 0\n",
+                "8 0 sda 1 0 20 0 2 0 24 0 0\n",
+                &devices,
+                12e9,
+            ))
+            .expect("second sample");
+        assert_eq!(sampler.stats.cpu, Some(50.0));
+        assert_eq!(sampler.stats.cores, vec![50.0]);
+        assert_eq!(sampler.stats.memory_used, 600 * 1024);
+        assert_eq!(sampler.stats.memory_total, 1000 * 1024);
+        assert_eq!(sampler.stats.swap_used, 0);
+        assert_eq!(sampler.stats.load, "0.50  0.40  0.30");
+        assert_eq!(sampler.stats.network_rx_per_sec, Some(1000.0));
+        assert_eq!(sampler.stats.network_tx_per_sec, Some(1000.0));
+        assert_eq!(sampler.stats.disk_read_per_sec, Some(2560.0));
+        assert_eq!(sampler.stats.disk_write_per_sec, Some(1024.0));
+        assert_eq!(sampler.stats.cpu_history.len(), 1);
+    }
+
+    /// A remote host that reboots, or a stream that reorders markers, must
+    /// read as "no rate" rather than as a negative or absurd one.
+    #[test]
+    fn a_backwards_marker_reports_no_rate() {
+        fn sample<'a>(devices: &'a HashSet<String>, marker_nanos: f64) -> ProcSample<'a> {
+            ProcSample {
+                stat: "cpu 100 0 0 900\n",
+                meminfo: "MemTotal: 1000 kB\nMemAvailable: 400 kB\n",
+                loadavg: "0.1 0.1 0.1\n",
+                net_route: "",
+                net_dev: "h\nh\neth0: 1000 0 0 0 0 0 0 0 2000 0\n",
+                diskstats: "8 0 sda 1 0 10 0 2 0 20 0 0\n",
+                devices,
+                df: "",
+                marker_nanos,
+            }
+        }
+        let devices = HashSet::from(["sda".to_owned()]);
+        let mut sampler = SystemSampler::new();
+        sampler.apply(&sample(&devices, 100.0)).expect("first");
+        sampler.apply(&sample(&devices, 90.0)).expect("second");
+        assert_eq!(sampler.stats.network_rx_per_sec, None);
+        assert_eq!(sampler.stats.disk_read_per_sec, None);
+    }
+
+    #[test]
+    fn df_reports_root_used_and_total() {
+        const DF: &str = "Filesystem 1024-blocks Used Available Capacity Mounted on\n\
+/dev/sda1 52428800 12582912 39845888 24% /\n\
+/dev/sdb1 100 50 50 50% /data\n";
+        assert_eq!(
+            disk_usage(DF),
+            (12_582_912 * 1024, 52_428_800 * 1024),
+            "root row only"
+        );
+        assert_eq!(
+            disk_usage("Filesystem 1024-blocks Used Available Capacity Mounted on\n"),
+            (0, 0)
+        );
+        assert_eq!(disk_usage(""), (0, 0));
+
+        let devices = HashSet::new();
+        fn sample<'a>(df: &'a str, devices: &'a HashSet<String>) -> ProcSample<'a> {
+            ProcSample {
+                stat: "cpu 1 2 3 4\n",
+                meminfo: "MemTotal: 1 kB\n",
+                loadavg: "",
+                net_route: "",
+                net_dev: "",
+                diskstats: "",
+                devices,
+                df,
+                marker_nanos: 1.0,
+            }
+        }
+        let mut sampler = SystemSampler::new();
+        sampler.apply(&sample(DF, &devices)).expect("with df");
+        assert_eq!(sampler.stats.disk_used, 12_582_912 * 1024);
+        assert_eq!(sampler.stats.disk_total, 52_428_800 * 1024);
+        sampler.apply(&sample("", &devices)).expect("without df");
+        assert_eq!(sampler.stats.disk_used, 12_582_912 * 1024);
+        assert_eq!(sampler.stats.disk_total, 52_428_800 * 1024);
+    }
+
     #[test]
     fn memory_uses_available_not_free() {
         let (used, total, used_swap, swap) = memory(

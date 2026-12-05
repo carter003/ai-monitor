@@ -1,5 +1,6 @@
 use crate::{
     model::{SourceState, UsageStats},
+    remote::RemoteView,
     system::SystemStats,
 };
 use ratatui::{
@@ -18,8 +19,6 @@ mod resources;
 #[cfg(test)]
 mod tests;
 mod token;
-
-use resources::draw_system;
 
 const CYAN: Color = Color::Rgb(11, 93, 107);
 const MUTED: Color = Color::Rgb(74, 84, 95);
@@ -73,12 +72,15 @@ impl FooterAction {
     }
 }
 
+// One argument per panel plus the frame, the view and the clock.
+#[allow(clippy::too_many_arguments)]
 pub fn draw(
     frame: &mut Frame,
     system: &SystemStats,
     states: &[SourceState],
     usage: &UsageStats,
     network: &crate::network::NetworkState,
+    remote: &RemoteView,
     view: &mut View,
     now: i64,
 ) {
@@ -99,72 +101,72 @@ pub fn draw(
     let parts = Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).split(area);
     let body = parts[0];
 
-    // Keep sidebar widths and the local token layout independent of the
-    // resource panel's responsive core grid. Lists retain their shared scroll.
+    // Left column: both system panels. Right column: local token usage above,
+    // AI routes and remaining quotas side by side below it.
     let columns = Layout::horizontal([
         Constraint::Length(sidebar_width(area.width)),
         Constraint::Min(0),
     ])
     .split(body);
-    let network_rows = if network.enabled {
-        network::lines(
-            network,
-            columns[0].width.saturating_sub(2),
-            std::time::Instant::now(),
-        )
-    } else {
-        vec![]
-    };
-    let network_height = if network.enabled {
-        network_rows.len() as u16 + 2
-    } else {
-        0
-    };
-    let fixed_network = network.enabled && body.height >= 12 + 8 + network_height;
-    let reserved = if fixed_network { network_height } else { 0 };
-    let system_height = resources::height(
-        body.height.saturating_sub(reserved),
-        columns[0].width,
-        system.cores.len(),
-    );
-    let sidebar = Layout::vertical([
-        Constraint::Length(system_height),
-        Constraint::Length(reserved),
-        Constraint::Min(0),
-    ])
-    .split(columns[0]);
-    draw_system(frame, sidebar[0], system);
-    if fixed_network {
-        let inner = panel(frame, sidebar[1], " AI 线路 ");
-        frame.render_widget(Paragraph::new(network_rows.clone()), inner);
-    }
-    let quota_area = sidebar[2];
-    let token_area = columns[1];
-    let quota_inner = quota::panel(frame, quota_area, states, now);
-    // Only the model ranking is rolling 24H. The charts and summary identify
-    // their own calendar periods instead of inheriting a misleading 24H title.
-    let token_inner = panel(frame, token_area, " 本地消耗 · Token ");
-    let (token_parts, charts_drawn) = token_rects(token_inner, usage);
-    let token_top = token_parts[0];
+    let right = columns[1];
 
-    let mut quota = vec![];
-    if network.enabled && !fixed_network {
-        quota.push(Line::styled("AI 线路", Style::default().fg(CYAN)));
-        quota.extend(network_rows);
-        quota.push(Line::raw(""));
+    let (local_area, remote_area) = left_rects(columns[0], system.cores.len());
+    resources::draw_system(frame, local_area, system);
+    if let Some(remote_area) = remote_area {
+        resources::draw_remote(frame, remote_area, remote);
     }
-    quota.extend(quota_panel_lines(states, quota_inner, now));
-    let token = token_panel_lines(usage, token_top);
-    let quota_max = quota.len().saturating_sub(quota_inner.height as usize);
-    let token_max = token.len().saturating_sub(token_top.height as usize);
-    view.page_size = (quota_inner.height as usize).max(token_top.height as usize);
-    view.max_scroll = quota_max.max(token_max);
-    view.scroll = view.scroll.min(view.max_scroll);
-    let scroll = view.scroll;
-    render_panel_lines(frame, quota_area, quota_inner, quota, scroll.min(quota_max));
-    render_panel_lines(frame, token_top, token_top, token, scroll.min(token_max));
-    if charts_drawn {
-        token::draw_charts(frame, &token_parts[1..], usage, now);
+
+    let inner_probe = Rect::new(
+        right.x + 1,
+        right.y + 1,
+        right.width.saturating_sub(2),
+        u16::MAX,
+    );
+    let needed = token_panel_lines(usage, inner_probe)
+        .len()
+        .min(u16::MAX as usize) as u16;
+    let (token_area, bottom) = right_rects(right, needed);
+    let token_inner = panel(frame, token_area, " 本地消耗 · Token ");
+    frame.render_widget(
+        Paragraph::new(token_panel_lines(usage, token_inner)),
+        token_inner,
+    );
+
+    let network_now = std::time::Instant::now();
+    let (network_area, quota_area) = bottom.map_or((None, None), |area| {
+        bottom_rects(area, network, network_now)
+    });
+    if let Some(area) = network_area {
+        let inner = panel(frame, area, " AI 线路 ");
+        frame.render_widget(
+            Paragraph::new(network::lines(network, inner.width, network_now)),
+            inner,
+        );
+    }
+    match quota_area {
+        Some(area) => {
+            let inner = quota::panel(frame, area, states, now);
+            let mut rows = vec![];
+            if network.enabled && network_area.is_none() {
+                // A short pane shares the quota list's scroll instead of
+                // clipping routes or hiding them when a fixed panel cannot fit.
+                rows.push(Line::styled("AI 线路", Style::default().fg(CYAN)));
+                rows.extend(network::lines(network, inner.width, network_now));
+                rows.push(Line::raw(""));
+                rows.push(Line::styled("AI 额度 · 剩余", Style::default().fg(CYAN)));
+            }
+            rows.extend(quota_panel_lines(states, inner, now));
+            view.max_scroll = rows.len().saturating_sub(inner.height as usize);
+            view.page_size = inner.height.max(1) as usize;
+            view.scroll = view.scroll.min(view.max_scroll);
+            render_panel_lines(frame, area, inner, rows, view.scroll);
+        }
+        // No quota panel at all: nothing on screen can scroll.
+        None => {
+            view.max_scroll = 0;
+            view.page_size = 1;
+            view.scroll = 0;
+        }
     }
 
     let web_url = view.web_address.map(|address| format!("http://{address}"));
@@ -226,65 +228,112 @@ pub fn draw(
     );
 }
 
-/// The summary and full-width ranking take only the rows they actually need.
-/// Charts share the remainder (within one row), separated from the content by
-/// one blank row. Short panes show as many readable charts as fit, rather than
-/// wasting space when all three cannot.
-fn token_rects(inner: Rect, usage: &UsageStats) -> ([Rect; 4], bool) {
-    const SEPARATOR: u16 = 1;
-    let content_height = token_panel_lines(
-        usage,
-        Rect {
-            height: u16::MAX,
-            ..inner
-        },
-    )
-    .len()
-    .min(u16::MAX as usize) as u16;
-    let remaining = inner
-        .height
-        .saturating_sub(content_height)
-        .saturating_sub(SEPARATOR);
-    let chart_count = if usage.error.is_none()
-        && (!usage.hours.buckets.is_empty() || !usage.month.buckets.is_empty())
-        && inner.width >= token::MIN_CHART_WIDTH
-    {
-        (remaining / token::MIN_CHART_HEIGHT).min(3)
+/// The left column holds both system panels: this host first, the remote host
+/// below it when the pane can still show the remote panel's metric rows.
+fn left_rects(area: Rect, core_count: usize) -> (Rect, Option<Rect>) {
+    let local = resources::height(area.height, area.width, core_count);
+    let room = area.height.saturating_sub(local);
+    if room >= MIN_REMOTE_HEIGHT {
+        (
+            Rect::new(area.x, area.y, area.width, local),
+            Some(Rect::new(area.x, area.y + local, area.width, room)),
+        )
     } else {
-        0
-    };
-    let charts_drawn = chart_count > 0;
-    let top_height = if charts_drawn {
-        content_height + SEPARATOR
-    } else {
-        inner.height
-    };
-    let parts = Layout::vertical([
-        Constraint::Length(top_height),
-        if chart_count >= 1 {
-            Constraint::Fill(1)
-        } else {
-            Constraint::Length(0)
-        },
-        if chart_count >= 2 {
-            Constraint::Fill(1)
-        } else {
-            Constraint::Length(0)
-        },
-        if chart_count >= 3 {
-            Constraint::Fill(1)
-        } else {
-            Constraint::Length(0)
-        },
-    ])
-    .split(inner);
-    ([parts[0], parts[1], parts[2], parts[3]], charts_drawn)
+        (area, None)
+    }
 }
+
+/// The token panel takes exactly the rows it needs; everything below belongs
+/// to the AI routes and quota panels.
+fn right_rects(area: Rect, token_rows: u16) -> (Rect, Option<Rect>) {
+    if area.height < MIN_TOKEN_HEIGHT + MIN_BOTTOM_HEIGHT {
+        return (area, None);
+    }
+    let height = token_rows
+        .saturating_add(2)
+        .min(area.height - MIN_BOTTOM_HEIGHT);
+    (
+        Rect::new(area.x, area.y, area.width, height),
+        Some(Rect::new(
+            area.x,
+            area.y + height,
+            area.width,
+            area.height - height,
+        )),
+    )
+}
+
+/// Split the lower region into `(AI routes, remaining quotas)`.
+///
+/// A fixed route panel must fit every rendered row, including narrow layouts
+/// and probe diagnostics. Otherwise its rows join the scrolling quota list.
+fn bottom_rects(
+    area: Rect,
+    network: &crate::network::NetworkState,
+    now: std::time::Instant,
+) -> (Option<Rect>, Option<Rect>) {
+    if !network.enabled {
+        return (None, Some(area));
+    }
+    let network_height = |width: u16| {
+        network::lines(network, width.saturating_sub(2), now)
+            .len()
+            .saturating_add(2)
+            .min(u16::MAX as usize) as u16
+    };
+    if area.width >= NETWORK_NARROW + PANEL_GAP + QUOTA_MIN_WIDTH {
+        let network_width = area
+            .width
+            .saturating_sub(PANEL_GAP + QUOTA_BAR_WIDTH)
+            .clamp(NETWORK_NARROW, NETWORK_WIDE);
+        if area.height >= network_height(network_width) {
+            let quota_width = area.width - PANEL_GAP - network_width;
+            return (
+                Some(Rect::new(area.x, area.y, network_width, area.height)),
+                Some(Rect::new(
+                    area.x + network_width + PANEL_GAP,
+                    area.y,
+                    quota_width,
+                    area.height,
+                )),
+            );
+        }
+    }
+    let height = network_height(area.width);
+    if area.height >= height.saturating_add(QUOTA_MIN_HEIGHT) {
+        return (
+            Some(Rect::new(area.x, area.y, area.width, height)),
+            Some(Rect::new(
+                area.x,
+                area.y + height,
+                area.width,
+                area.height - height,
+            )),
+        );
+    }
+    (None, Some(area))
+}
+
+/// Borders plus one summary row.
+const MIN_TOKEN_HEIGHT: u16 = 3;
+/// Minimum lower region for quotas and a scrolling route fallback.
+const MIN_BOTTOM_HEIGHT: u16 = 8;
+/// Inner width 36: one row per route.
+const NETWORK_WIDE: u16 = 38;
+/// Inner width 28: two rows per route.
+const NETWORK_NARROW: u16 = 30;
+/// Inner width 36, where `quota::Columns` draws progress bars.
+const QUOTA_BAR_WIDTH: u16 = 38;
+/// Inner width 24: label, remaining and time to reset.
+const QUOTA_MIN_WIDTH: u16 = 26;
+const QUOTA_MIN_HEIGHT: u16 = 8;
+const PANEL_GAP: u16 = 1;
+/// Borders plus CPU/MEM/SWP/硬盘/NET/DSK/LOAD.
+const MIN_REMOTE_HEIGHT: u16 = 9;
 
 fn sidebar_width(width: u16) -> u16 {
     (width * 2 / 5).clamp(28, 48).min(width / 2)
 }
-
 fn panel(frame: &mut Frame, area: Rect, title: &str) -> Rect {
     let block = Block::default()
         .borders(Borders::ALL)

@@ -1,7 +1,10 @@
 //! System resources: values first, per-core meters second, history last.
 //! This module only renders SystemStats; sampling and the other panels are unchanged.
 use super::{AMBER, CYAN, GREEN, INK, MUTED, RED, columns, truncate};
-use crate::system::{SystemStats, gib};
+use crate::{
+    remote::{RemoteStatus, RemoteView},
+    system::{SystemStats, gib},
+};
 use ratatui::{
     Frame,
     layout::Rect,
@@ -15,6 +18,8 @@ mod tests;
 
 const TRACK: Color = Color::Rgb(205, 214, 221);
 const HISTORY_HEIGHT: usize = 4; // heading, at least two plot rows, footer
+/// Borders plus CPU/MEM/SWP/NET/DSK/LOAD for the local host.
+const MIN_LOCAL_HEIGHT: u16 = 8;
 
 fn content_width(width: u16) -> u16 {
     let inner = width.saturating_sub(2);
@@ -25,7 +30,8 @@ fn core_columns(width: u16) -> usize {
     if width >= 28 { 2 } else { 1 }
 }
 
-/// Keep eight rows for quotas; count core rows, not individual CPUs.
+/// Reserve nine remote rows only after the local metric rows fit. Core rows
+/// count rows in the responsive grid, not individual CPUs.
 pub(super) fn height(body_height: u16, width: u16, core_count: usize) -> u16 {
     let rows = core_count
         .max(1)
@@ -33,7 +39,11 @@ pub(super) fn height(body_height: u16, width: u16, core_count: usize) -> u16 {
     (rows.min(u16::MAX as usize) as u16)
         .saturating_add(14)
         .max(body_height / 3)
-        .min(body_height.saturating_sub(8))
+        .min(
+            body_height
+                .saturating_sub(9)
+                .max(MIN_LOCAL_HEIGHT.min(body_height)),
+        )
 }
 
 /// Slices are always contained in the parent, including zero-sized panes.
@@ -427,25 +437,103 @@ fn cores_and_history(frame: &mut Frame, area: Rect, stats: &SystemStats) {
 }
 
 pub(super) fn draw_system(frame: &mut Frame, area: Rect, stats: &SystemStats) {
-    let title = if stats.error.is_some() {
-        " 系统资源 · 读取失败 "
+    let (title, color) = if stats.error.is_some() {
+        (" 系统资源 · 读取失败 ", AMBER)
     } else if area.width >= 28 {
-        " 系统资源 · 已用 "
+        (" 系统资源 · 已用 ", CYAN)
     } else {
-        " 系统资源 "
+        (" 系统资源 ", CYAN)
     };
+    let inner = panel(frame, area, title, color);
+    draw_body(frame, inner, stats, false, stats.error.as_deref());
+}
+
+/// A second host, same panel: the remote stream feeds `SystemStats` through
+/// the same parsers, so only the title and the connection notice differ.
+pub(super) fn draw_remote(frame: &mut Frame, area: Rect, view: &RemoteView) {
+    let (title, color) = match (&view.status, view.configured) {
+        (_, false) => (format!(" {} · 未配置 ", view.label), MUTED),
+        (RemoteStatus::Live, _) => (format!(" {} · 系统资源 · 已用 ", view.label), CYAN),
+        (RemoteStatus::Connecting, _) => (format!(" {} · 连接中 ", view.label), MUTED),
+        (RemoteStatus::Failed(_), _) => (format!(" {} · 连接失败 ", view.label), AMBER),
+    };
+    let inner = panel(frame, area, &title, color);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+    if !view.configured {
+        text(
+            frame,
+            row(inner, 0),
+            &truncate(
+                " 配置 remote_ssh_target 后显示远端主机资源",
+                inner.width as usize,
+            ),
+            MUTED,
+            false,
+        );
+        return;
+    }
+    if !view.has_data() {
+        let notice = match &view.status {
+            RemoteStatus::Failed(message) => {
+                format!("{message} · 重试中")
+            }
+            _ => " 正在建立 SSH 连接 …".to_owned(),
+        };
+        text(
+            frame,
+            row(inner, 0),
+            &truncate(&notice, inner.width as usize),
+            if matches!(view.status, RemoteStatus::Failed(_)) {
+                AMBER
+            } else {
+                MUTED
+            },
+            false,
+        );
+        return;
+    }
+    let notice = match &view.status {
+        RemoteStatus::Failed(message) => Some(message.as_str()),
+        _ => view.stats.error.as_deref(),
+    };
+    let inner = if let Some(notice) = notice {
+        // A failed connection can retain useful metrics. Put the reason before
+        // those rows so it survives even the minimum-height remote panel.
+        text(
+            frame,
+            row(inner, 0),
+            &truncate(notice, inner.width as usize),
+            AMBER,
+            false,
+        );
+        slice(inner, 0, 1, inner.width, inner.height)
+    } else {
+        inner
+    };
+    draw_body(frame, inner, &view.stats, true, None);
+}
+
+fn panel(frame: &mut Frame, area: Rect, title: &str, color: Color) -> Rect {
     let block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .title(title)
-        .title_style(
-            Style::default()
-                .fg(if stats.error.is_some() { AMBER } else { CYAN })
-                .add_modifier(Modifier::BOLD),
-        )
+        .title_style(Style::default().fg(color).add_modifier(Modifier::BOLD))
         .border_style(Style::default().fg(MUTED));
     let inner = block.inner(area);
     frame.render_widget(block, area);
+    inner
+}
+
+fn draw_body(
+    frame: &mut Frame,
+    inner: Rect,
+    stats: &SystemStats,
+    disk_row: bool,
+    error: Option<&str>,
+) {
     let pad = if inner.width >= 26 { 1 } else { 0 };
     let inner = slice(
         inner,
@@ -500,6 +588,26 @@ pub(super) fn draw_system(frame: &mut Frame, area: Rect, stats: &SystemStats) {
         AMBER,
     );
     let mut y = 3;
+    if disk_row {
+        let disk = if stats.disk_total == 0 {
+            "采样中".into()
+        } else {
+            format!(
+                "{:.1}/{:.1} GiB",
+                gib(stats.disk_used),
+                gib(stats.disk_total)
+            )
+        };
+        metric(
+            frame,
+            row(inner, y),
+            "硬盘",
+            used_percent(stats.disk_used, stats.disk_total),
+            &disk,
+            CYAN,
+        );
+        y += 1;
+    }
     io_row(
         frame,
         row(inner, y),
@@ -524,7 +632,7 @@ pub(super) fn draw_system(frame: &mut Frame, area: Rect, stats: &SystemStats) {
     y += 1;
     load_row(frame, row(inner, y), &stats.load);
     y += 1;
-    if let Some(error) = &stats.error {
+    if let Some(error) = error {
         text(
             frame,
             row(inner, y),

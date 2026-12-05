@@ -98,7 +98,7 @@ pub(super) fn lines(state: &NetworkState, width: u16, now: Instant) -> Vec<Line<
 mod tests {
     use super::*;
     use crate::{
-        model::UsageStats,
+        model::{Card, Source, SourceState, UsageStats},
         network::{NetworkUpdate, Probe},
         system::SystemStats,
         ui::{self, View},
@@ -145,55 +145,127 @@ mod tests {
         }
     }
     #[test]
-    fn fixed_panel_and_short_scroll_fallback() {
-        let state = sample();
-        for (width, height, fixed) in [
-            (120, 40, true),
-            (80, 40, true),
-            (40, 60, true),
-            (120, 24, false),
-            (26, 12, false),
-        ] {
+    fn route_panels_keep_every_narrow_row_and_diagnostic() {
+        let mut state = sample();
+        for (index, route) in state.routes.iter_mut().enumerate() {
+            route.current.as_mut().unwrap().note = Some(format!("diagnostic-{index}"));
+        }
+        for (width, height) in [(52, 60), (110, 30)] {
             let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
             let mut view = View::default();
             terminal
-                .draw(|f| {
+                .draw(|frame| {
                     ui::draw(
-                        f,
+                        frame,
                         &SystemStats::default(),
                         &[],
                         &UsageStats::default(),
                         &state,
+                        &crate::remote::RemoteView::new(String::new(), false),
                         &mut view,
                         100,
                     )
                 })
                 .unwrap();
-            let buffer = terminal.backend().buffer();
-            let text = format!("{buffer:?}");
+            let text = crate::ui::tests::buffer_text(terminal.backend().buffer());
+            for (index, (name, _)) in ROUTES.iter().enumerate() {
+                assert!(
+                    text.contains(name),
+                    "{width}x{height} missing {name}: {text}"
+                );
+                let diagnostic = format!("diagnostic-{index}");
+                assert!(text.contains(&diagnostic), "{width}x{height}: {text}");
+            }
+            assert_eq!(text.matches("4580ms").count(), ROUTES.len(), "{text}");
+            assert!(text.contains("连通率近5分钟"), "{width}x{height}: {text}");
+        }
+    }
+    #[test]
+    fn short_route_panels_keep_all_routes_reachable_by_scrolling() {
+        let mut state = sample();
+        for (index, route) in state.routes.iter_mut().enumerate() {
+            route.current.as_mut().unwrap().note = Some(format!("note-{index}"));
+        }
+        let mut quota = SourceState::new(Source::Go, Duration::from_secs(60));
+        quota.fetched_at = Some(100);
+        quota.refreshing = false;
+        quota.cards = vec![Card {
+            title: "quota-end".into(),
+            meters: vec![],
+            balance: None,
+            note: None,
+        }];
+        for (width, height) in [(26, 12), (80, 24), (110, 18), (160, 18)] {
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+            let mut view = View::default();
+            let mut seen = String::new();
+            loop {
+                terminal
+                    .draw(|frame| {
+                        ui::draw(
+                            frame,
+                            &SystemStats::default(),
+                            std::slice::from_ref(&quota),
+                            &UsageStats::default(),
+                            &state,
+                            &crate::remote::RemoteView::new(String::new(), false),
+                            &mut view,
+                            100,
+                        )
+                    })
+                    .unwrap();
+                seen.push_str(&crate::ui::tests::buffer_text(terminal.backend().buffer()));
+                seen.push('\n');
+                if view.scroll == view.max_scroll {
+                    break;
+                }
+                view.scroll += 1;
+            }
+            for (index, (name, _)) in ROUTES.iter().enumerate() {
+                assert!(
+                    seen.contains(name),
+                    "{width}x{height} missing {name}: {seen}"
+                );
+                let diagnostic = format!("note-{index}");
+                assert!(seen.contains(&diagnostic), "{width}x{height}: {seen}");
+            }
+            assert!(seen.contains("4580ms"), "{width}x{height}: {seen}");
+            assert!(seen.contains("quota-end"), "{width}x{height}: {seen}");
+        }
+    }
+    #[test]
+    fn fixed_panel_and_short_scroll_fallback() {
+        let state = sample();
+        for (width, height) in [(120, 40), (80, 40), (40, 60), (26, 12)] {
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+            let mut view = View::default();
+            let render = |terminal: &mut Terminal<TestBackend>, view: &mut View| {
+                terminal
+                    .draw(|f| {
+                        ui::draw(
+                            f,
+                            &SystemStats::default(),
+                            &[],
+                            &UsageStats::default(),
+                            &state,
+                            &crate::remote::RemoteView::new(String::new(), false),
+                            view,
+                            100,
+                        )
+                    })
+                    .unwrap();
+            };
+            render(&mut terminal, &mut view);
+            let text = format!("{:?}", terminal.backend().buffer());
             assert!(text.contains("AI 线路"), "{width}x{height}: {text}");
-            if fixed {
-                assert!(text.contains("SuperGrok"));
-                assert!(text.contains("AGY"));
-                assert!(text.contains("4580ms"));
-            } else {
-                assert!(view.max_scroll > 0);
+            if width >= 80 {
+                for expected in ["SuperGrok", "AGY", "4580ms"] {
+                    assert!(text.contains(expected), "{width}x{height}: {text}");
+                }
             }
             view.scroll = usize::MAX;
-            terminal
-                .draw(|f| {
-                    ui::draw(
-                        f,
-                        &SystemStats::default(),
-                        &[],
-                        &UsageStats::default(),
-                        &state,
-                        &mut view,
-                        100,
-                    )
-                })
-                .unwrap();
-            assert!(view.scroll <= view.max_scroll);
+            render(&mut terminal, &mut view);
+            assert!(view.scroll <= view.max_scroll, "{width}x{height}");
         }
     }
     #[test]
