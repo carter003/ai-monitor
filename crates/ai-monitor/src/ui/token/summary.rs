@@ -1,5 +1,5 @@
-//! Two-line period summary for local token usage: tokens above, money directly
-//! below in the same columns. A pane that cannot fit all five periods wraps
+//! Two-line period summary: vertical labels beside right-aligned token and
+//! money values. A pane that cannot fit all five periods wraps
 //! whole groups (a token row and its money row); no line overflows.
 
 use super::{CYAN, INK, MUTED, columns, compact, money, truncate};
@@ -14,13 +14,14 @@ mod tests;
 
 #[derive(Clone)]
 struct SummaryItem {
-    label: String,
+    labels: [String; 2],
     tokens: String,
     cost: String,
 }
 
 fn items(usage: &UsageStats) -> [SummaryItem; 5] {
     let days = usage.running_days;
+    let day_width = days.to_string().len().max(columns("天"));
     let average_tokens = usage.all_total.tokens.checked_div(days).unwrap_or(0);
     let average_cost = if days == 0 {
         0
@@ -30,27 +31,30 @@ fn items(usage: &UsageStats) -> [SummaryItem; 5] {
 
     [
         SummaryItem {
-            label: "当日".into(),
+            labels: ["当".into(), "日".into()],
             tokens: compact(usage.day_total.tokens),
             cost: money(usage.day_total.cost),
         },
         SummaryItem {
-            label: "本周".into(),
+            labels: ["本".into(), "周".into()],
             tokens: compact(usage.week_total.tokens),
             cost: money(usage.week_total.cost),
         },
         SummaryItem {
-            label: "本月".into(),
+            labels: ["本".into(), "月".into()],
             tokens: compact(usage.month_total.tokens),
             cost: money(usage.month_total.cost),
         },
         SummaryItem {
-            label: format!("累计{days}天"),
+            labels: [
+                format!("累 {days:>day_width$}"),
+                format!("计 {}天", " ".repeat(day_width - columns("天"))),
+            ],
             tokens: compact(usage.all_total.tokens),
             cost: money(usage.all_total.cost),
         },
         SummaryItem {
-            label: "平均".into(),
+            labels: ["平".into(), "均".into()],
             tokens: compact(average_tokens),
             cost: format!("${average_cost}"),
         },
@@ -79,7 +83,15 @@ const NARROW: Separator = Separator {
 };
 
 fn cell_width(item: &SummaryItem) -> usize {
-    columns(&item.label) + 1 + columns(&item.tokens).max(columns(&item.cost))
+    label_width(item) + 1 + columns(&item.tokens).max(columns(&item.cost))
+}
+
+fn label_width(item: &SummaryItem) -> usize {
+    item.labels
+        .iter()
+        .map(|label| columns(label))
+        .max()
+        .unwrap_or(0)
 }
 
 fn metrics_row(
@@ -87,35 +99,33 @@ fn metrics_row(
     widths: &[usize],
     money_row: bool,
     separator: Separator,
-    width: usize,
 ) -> Line<'static> {
     let mut spans = Vec::new();
     for (index, item) in items.iter().enumerate() {
         let cell = widths[index];
-        let raw_label = if money_row {
-            " ".repeat(columns(&item.label))
+        if cell == 1 {
+            spans.push(Span::styled("…", Style::default().fg(MUTED)));
         } else {
-            item.label.clone()
-        };
-        let label = truncate(&raw_label, cell.saturating_sub(1));
-        let raw_value = if money_row {
-            item.cost.clone()
-        } else {
-            item.tokens.clone()
-        };
-        let value = truncate(&raw_value, cell.saturating_sub(columns(&label) + 1));
-        let label_width = columns(&label);
-        let value_width = columns(&value);
-        let color = if money_row { CYAN } else { INK };
-        spans.push(Span::styled(label, Style::default().fg(MUTED)));
-        spans.push(Span::raw(" "));
-        spans.push(Span::styled(
-            value,
-            Style::default().fg(color).add_modifier(Modifier::BOLD),
-        ));
-        let pad = cell.saturating_sub(label_width + 1 + value_width);
-        if pad > 0 {
-            spans.push(Span::raw(" ".repeat(pad)));
+            let label_cols = label_width(item).min(cell.saturating_sub(2));
+            let label = truncate(&item.labels[usize::from(money_row)], label_cols);
+            let label_pad = label_cols - columns(&label);
+            let value_cols = cell.saturating_sub(label_cols + 1);
+            let raw_value = if money_row { &item.cost } else { &item.tokens };
+            // An incomplete number could be mistaken for a smaller amount.
+            let value = if columns(raw_value) <= value_cols {
+                raw_value.as_str()
+            } else {
+                "…"
+            };
+            let color = if money_row { CYAN } else { INK };
+            spans.push(Span::styled(label, Style::default().fg(MUTED)));
+            spans.push(Span::raw(
+                " ".repeat(label_pad + 1 + value_cols - columns(value)),
+            ));
+            spans.push(Span::styled(
+                value.to_owned(),
+                Style::default().fg(color).add_modifier(Modifier::BOLD),
+            ));
         }
         if index + 1 < items.len() {
             spans.push(if separator.muted {
@@ -125,13 +135,6 @@ fn metrics_row(
             });
         }
     }
-    let used: usize =
-        widths.iter().sum::<usize>() + columns(separator.text) * items.len().saturating_sub(1);
-    if let Some(rest) = width.checked_sub(used)
-        && rest > 0
-    {
-        spans.push(Span::raw(" ".repeat(rest)));
-    }
     Line::from(spans)
 }
 
@@ -139,10 +142,21 @@ fn push_group(
     items: &[SummaryItem],
     widths: &[usize],
     width: usize,
+    separator: Separator,
     result: &mut Vec<Line<'static>>,
 ) {
-    result.push(metrics_row(items, widths, false, NARROW, width));
-    result.push(metrics_row(items, widths, true, NARROW, width));
+    let used =
+        widths.iter().sum::<usize>() + columns(separator.text) * items.len().saturating_sub(1);
+    let spare = width.saturating_sub(used);
+    // Share spare columns among all periods instead of leaving a blank tail.
+    // Both rows use the same cells, so separators and numeric right edges align.
+    let widths: Vec<_> = widths
+        .iter()
+        .enumerate()
+        .map(|(index, cell)| cell + spare / items.len() + usize::from(index < spare % items.len()))
+        .collect();
+    result.push(metrics_row(items, &widths, false, separator));
+    result.push(metrics_row(items, &widths, true, separator));
 }
 
 pub(super) fn lines(usage: &UsageStats, width: usize) -> Vec<Line<'static>> {
@@ -156,10 +170,9 @@ pub(super) fn lines(usage: &UsageStats, width: usize) -> Vec<Line<'static>> {
         let used =
             widths.iter().sum::<usize>() + columns(separator.text) * totals.len().saturating_sub(1);
         if used <= width {
-            return vec![
-                metrics_row(&totals, &widths, false, separator, width),
-                metrics_row(&totals, &widths, true, separator, width),
-            ];
+            let mut result = Vec::with_capacity(2);
+            push_group(&totals, &widths, width, separator, &mut result);
+            return result;
         }
     }
     // Otherwise wrap whole groups, keeping token and money rows paired.
@@ -171,7 +184,7 @@ pub(super) fn lines(usage: &UsageStats, width: usize) -> Vec<Line<'static>> {
     for item in totals {
         let cell = cell_width(&item).min(width);
         if !group.is_empty() && used + sep_width + cell > width {
-            push_group(&group, &widths, width, &mut result);
+            push_group(&group, &widths, width, NARROW, &mut result);
             group.clear();
             widths.clear();
             used = 0;
@@ -181,7 +194,7 @@ pub(super) fn lines(usage: &UsageStats, width: usize) -> Vec<Line<'static>> {
         widths.push(cell);
     }
     if !group.is_empty() {
-        push_group(&group, &widths, width, &mut result);
+        push_group(&group, &widths, width, NARROW, &mut result);
     }
     result
 }

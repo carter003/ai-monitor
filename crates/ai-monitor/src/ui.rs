@@ -112,9 +112,15 @@ pub fn draw(
     let right = columns[1];
 
     let (local_area, remote_area) = left_rects(columns[0], system, remote);
-    resources::draw_system(frame, local_area, system);
+    let plot_rows = local_area.height.saturating_sub(resources::chrome_rows(
+        local_area.width,
+        system.cores.len(),
+        false,
+        system.error.is_some(),
+    ));
+    resources::draw_system(frame, local_area, system, plot_rows);
     if let Some(remote_area) = remote_area {
-        resources::draw_remote(frame, remote_area, remote);
+        resources::draw_remote(frame, remote_area, remote, plot_rows);
     }
 
     let inner_probe = Rect::new(
@@ -257,8 +263,8 @@ pub fn draw(
 }
 
 /// The left column holds both system panels: this host first, the remote host
-/// below it. Both trend graphs get the same number of plot rows, so the two
-/// hosts read on one scale.
+/// below it. Use every body row, including an odd remainder. The renderer
+/// shares the local plot budget with the remote host to keep both scales equal.
 fn left_rects(area: Rect, system: &SystemStats, remote: &RemoteView) -> (Rect, Option<Rect>) {
     let local_chrome = resources::chrome_rows(
         area.width,
@@ -275,7 +281,7 @@ fn left_rects(area: Rect, system: &SystemStats, remote: &RemoteView) -> (Rect, O
         .saturating_add(remote_chrome)
         .saturating_add(2 * resources::MIN_PLOT_ROWS);
     if remote_capable && area.height >= both {
-        let plot = ((area.height - local_chrome - remote_chrome) / 2).min(resources::MAX_PLOT_ROWS);
+        let plot = (area.height - local_chrome - remote_chrome) / 2;
         let local = local_chrome + plot;
         return (
             Rect::new(area.x, area.y, area.width, local),
@@ -283,7 +289,7 @@ fn left_rects(area: Rect, system: &SystemStats, remote: &RemoteView) -> (Rect, O
                 area.x,
                 area.y + local,
                 area.width,
-                remote_chrome + plot,
+                area.height - local,
             )),
         );
     }
@@ -356,13 +362,13 @@ fn bottom_rects(
             quota: Some(area),
         };
     }
-    let network_width = area
-        .width
-        .saturating_sub(PANEL_GAP + QUOTA_BAR_WIDTH)
-        .clamp(NETWORK_NARROW, NETWORK_WIDE);
     if area.width >= NETWORK_NARROW + PANEL_GAP + QUOTA_MIN_WIDTH
         && area.height >= MIN_TREND_HEIGHT + 5
     {
+        // The quota list only needs its readable numeric columns. Give the
+        // remaining width to the shared trend/route column instead of capping
+        // it at the route grid's former 45-column width.
+        let network_width = area.width - PANEL_GAP - QUOTA_MIN_WIDTH;
         let grid_width = network_width.saturating_sub(2);
         let network_rows = network::grid_lines(network, grid_width, now)
             .len()
@@ -406,14 +412,8 @@ const MIN_BOTTOM_HEIGHT: u16 = 8;
 const MIN_TREND_HEIGHT: u16 = 5;
 /// Compact plot used when the trend shares the quota list's scroll.
 const FALLBACK_TREND_HEIGHT: usize = 8;
-/// Inner width 43: two equal columns share a divider; one extra column
-/// keeps `连 1220ms 响 4580ms` on one row after gutters.
-const NETWORK_WIDE: u16 = 45;
 /// Inner width 28: two rows per route in the scrolling fallback.
 const NETWORK_NARROW: u16 = 30;
-/// Outer width 27: quotas give four columns to the split AI side; inner 25
-/// stays below `quota::Columns`' 34-column progress-bar threshold.
-const QUOTA_BAR_WIDTH: u16 = 27;
 /// Inner width 24: label, remaining and time to reset.
 const QUOTA_MIN_WIDTH: u16 = 26;
 const PANEL_GAP: u16 = 1;

@@ -28,7 +28,7 @@ fn fixture() -> SystemStats {
 fn render(stats: &SystemStats, width: u16, height: u16) -> Buffer {
     let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
     terminal
-        .draw(|frame| draw_system(frame, frame.area(), stats))
+        .draw(|frame| draw_system(frame, frame.area(), stats, MAX_PLOT_ROWS))
         .unwrap();
     terminal.backend().buffer().clone()
 }
@@ -280,7 +280,7 @@ fn rendering_stays_inside_an_offset_panel() {
     let mut terminal = Terminal::new(TestBackend::new(64, 30)).unwrap();
     let area = Rect::new(3, 4, 32, 16);
     terminal
-        .draw(|frame| draw_system(frame, area, &fixture()))
+        .draw(|frame| draw_system(frame, area, &fixture(), MAX_PLOT_ROWS))
         .unwrap();
     let buffer = terminal.backend().buffer();
     for y in 0..30 {
@@ -315,7 +315,7 @@ fn the_remote_panel_adds_a_disk_usage_row() {
     view.apply(crate::remote::RemoteUpdate::Sample(Box::new(stats.clone())));
     let mut terminal = Terminal::new(TestBackend::new(48, 20)).unwrap();
     terminal
-        .draw(|frame| draw_remote(frame, frame.area(), &view))
+        .draw(|frame| draw_remote(frame, frame.area(), &view, MAX_PLOT_ROWS))
         .unwrap();
     let remote = text_of(terminal.backend().buffer());
     for value in ["硬盘", "12.3/50.0 GiB", "24.6%"] {
@@ -332,7 +332,7 @@ fn failed_disk_refresh_renders_unavailable_while_other_metrics_stay_live() {
     assert_eq!(remote.stats.disk_total, 0);
     let mut terminal = Terminal::new(TestBackend::new(48, 20)).unwrap();
     terminal
-        .draw(|frame| draw_remote(frame, frame.area(), &remote))
+        .draw(|frame| draw_remote(frame, frame.area(), &remote, MAX_PLOT_ROWS))
         .unwrap();
     let text = text_of(terminal.backend().buffer());
     let disk_row = text.lines().find(|line| line.contains("硬盘")).unwrap();
@@ -353,7 +353,7 @@ fn the_first_remote_snapshot_shows_metrics_while_cpu_warms_up() {
     remote.apply(crate::remote::RemoteUpdate::Sample(Box::new(stats)));
     let mut terminal = Terminal::new(TestBackend::new(48, 20)).unwrap();
     terminal
-        .draw(|frame| draw_remote(frame, frame.area(), &remote))
+        .draw(|frame| draw_remote(frame, frame.area(), &remote, MAX_PLOT_ROWS))
         .unwrap();
     let text = text_of(terminal.backend().buffer());
     for value in ["CPU", "采样中", "6.7/19.5 GiB", "12.0/50.0 GiB", "LOAD"] {
@@ -371,7 +371,7 @@ fn a_nine_row_remote_panel_keeps_the_failure_reason_beside_stale_metrics() {
     )));
     let mut terminal = Terminal::new(TestBackend::new(48, 9)).unwrap();
     terminal
-        .draw(|frame| draw_remote(frame, frame.area(), &remote))
+        .draw(|frame| draw_remote(frame, frame.area(), &remote, MAX_PLOT_ROWS))
         .unwrap();
     let text = text_of(terminal.backend().buffer());
     for value in [

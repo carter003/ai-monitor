@@ -379,7 +379,7 @@ fn fallback_hourly_trend_stays_within_the_viewport() {
 #[test]
 fn the_total_survives_a_short_pane_without_a_double_frame() {
     let (text, _) = render(&sample_usage(), 80, 13);
-    assert!(text.contains("累计"), "{text}");
+    assert!(text.contains('累') && text.contains('计'), "{text}");
     assert!(text.contains("126.3B"), "{text}");
     assert!(text.contains("$1.25") && text.contains("$318.6"), "{text}");
     assert!(!text.contains('╔') && !text.contains('╚'));
@@ -483,8 +483,8 @@ fn the_ai_column_splits_a_trend_over_a_bottom_aligned_route_grid() {
     assert_eq!(trend.height + routes.height, bottom.height);
     assert_eq!(trend.bottom(), routes.y);
     assert!(trend.height > routes.height, "{trend:?} {routes:?}");
-    assert_eq!(routes.width, 45, "{routes:?}");
-    assert_eq!(quota.width, 30, "{quota:?}");
+    assert_eq!(routes.width, 49, "{routes:?}");
+    assert_eq!(quota.width, 26, "{quota:?}");
 
     let mut terminal = Terminal::new(TestBackend::new(120, 48)).unwrap();
     let mut view = View::default();
@@ -699,6 +699,71 @@ fn both_trend_graphs_share_one_height_and_a_fixed_scale() {
 }
 
 #[test]
+fn system_and_ai_borders_align_at_odd_even_and_tall_heights() {
+    let local = SystemStats {
+        cpu: Some(40.),
+        cores: vec![5.; 12],
+        cpu_history: std::iter::repeat_n(40., 44).collect(),
+        ..SystemStats::default()
+    };
+    let remote = remote_fixture();
+    let network = network_fixture();
+    for height in [40, 41, 48, 49, 80, 81] {
+        let mut terminal = Terminal::new(TestBackend::new(120, height)).unwrap();
+        terminal
+            .draw(|frame| {
+                super::draw(
+                    frame,
+                    &local,
+                    &[],
+                    &sample_usage(),
+                    &network,
+                    &remote,
+                    &mut View::default(),
+                    100,
+                )
+            })
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        let sidebar = sidebar_width(120);
+        assert_eq!(buffer[(0, 0)].symbol(), "╭", "height={height}");
+        assert_eq!(buffer[(sidebar, 0)].symbol(), "╭", "height={height}");
+        assert_eq!(buffer[(0, height - 2)].symbol(), "╰", "height={height}");
+        assert_eq!(
+            buffer[(sidebar - 1, height - 2)].symbol(),
+            "╯",
+            "height={height}"
+        );
+        assert_eq!(buffer[(119, height - 2)].symbol(), "╯", "height={height}");
+
+        let (local_area, remote_area) =
+            left_rects(Rect::new(0, 0, sidebar, height - 1), &local, &remote);
+        let plot_height = |area: Rect| {
+            let row_contains = |y, needle: &str| {
+                let row: String = (area.x..area.right())
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect();
+                row.contains(needle)
+            };
+            // CJK continuation cells are spaces in the buffer. Use the ASCII
+            // heading prefix and footer scale to measure the actual plot.
+            let title = (area.y..area.bottom())
+                .find(|&y| row_contains(y, "CPU ") && row_contains(y, "峰"))
+                .unwrap_or_else(|| panic!("missing history at {height}: {}", buffer_text(buffer)));
+            let footer = (title + 1..area.bottom())
+                .find(|&y| row_contains(y, "0–100%"))
+                .unwrap();
+            assert_eq!(footer, area.bottom() - 2, "height={height}");
+            footer - title - 1
+        };
+        let local_plot = plot_height(local_area);
+        let remote_plot = plot_height(remote_area.unwrap());
+        assert_eq!(local_plot, remote_plot, "height={height}");
+        assert!((resources::MIN_PLOT_ROWS..=resources::MAX_PLOT_ROWS).contains(&local_plot));
+    }
+}
+
+#[test]
 fn an_unconfigured_remote_host_says_how_to_enable_it() {
     let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
     let mut view = View::default();
@@ -782,21 +847,22 @@ fn the_layout_splits_system_left_and_ai_right() {
     // Both the 24H and monthly model tables share the same column format.
     assert_eq!(text.matches("IN(缓存)").count(), 2, "{text}");
     assert_eq!(text.matches("THINK").count(), 2, "{text}");
-    // The five periods share a row; their money sits in the next one.
+    // The five periods share two rows: vertical labels beside token/money.
     let rows: Vec<_> = text.lines().collect();
     let summary = rows
         .iter()
-        .find(|row| row.contains("当日"))
+        .find(|row| row.contains("1.4M"))
         .unwrap_or_else(|| panic!("no summary row: {text}"));
-    for label in ["当日", "本周", "本月", "累计", "平均"] {
+    for label in ["当", "本", "累", "平"] {
         assert!(summary.contains(label), "missing {label}: {summary}");
     }
-    assert_eq!(rows.iter().filter(|row| row.contains("当日")).count(), 1);
     let money = rows
         .iter()
         .find(|row| row.contains("$1.25"))
         .unwrap_or_else(|| panic!("no money row: {text}"));
-    assert!(!money.contains("当日"), "{money}");
+    for label in ["日", "周", "月", "计", "均", "天"] {
+        assert!(money.contains(label), "missing {label}: {money}");
+    }
 }
 
 #[test]
