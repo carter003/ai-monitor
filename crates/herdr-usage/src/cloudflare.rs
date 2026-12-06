@@ -939,6 +939,53 @@ pub struct FetchedAnalytics {
     pub daily_records: Vec<(String, String, String, f64)>,
 }
 
+/// 本计费周期内按账户统计的用量事实，与 `StorageDetails` 一起构成
+/// `build_current_period_summary` 的输入。两者分开是因为存储项来自 REST
+/// 端点、其余来自 GraphQL analytics，缺失时可各自独立降级。
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PeriodUsage {
+    pub workers_requests: u64,
+    pub workers_cpu_time_us: u64,
+    pub workers_errors: u64,
+    pub d1_rows_read: u64,
+    pub d1_rows_written: u64,
+    pub d1_read_queries: u64,
+    pub d1_write_queries: u64,
+    pub r2_class_a_operations: u64,
+    pub r2_class_b_operations: u64,
+    pub r2_operations: u64,
+    pub kv_read_operations: u64,
+    pub kv_write_operations: u64,
+    /// None = 该数据集缺失/字段为空，不得显示为 0。
+    pub kv_storage_bytes: Option<u64>,
+    pub analytics_engine_points: u64,
+    pub observability_events: Option<u64>,
+}
+
+impl FetchedAnalytics {
+    /// 账户级计数，不带逐日明细；`observability_events` 单独传入，因为它
+    /// 来自另一次查询，失败时必须以 None 而不是 0 表示"未采集"。
+    pub fn period(&self, observability_events: Option<u64>) -> PeriodUsage {
+        PeriodUsage {
+            workers_requests: self.workers_requests,
+            workers_cpu_time_us: self.workers_cpu_time_us,
+            workers_errors: self.workers_errors,
+            d1_rows_read: self.d1_rows_read,
+            d1_rows_written: self.d1_rows_written,
+            d1_read_queries: self.d1_read_queries,
+            d1_write_queries: self.d1_write_queries,
+            r2_class_a_operations: self.r2_class_a_operations,
+            r2_class_b_operations: self.r2_class_b_operations,
+            r2_operations: self.r2_operations,
+            kv_read_operations: self.kv_read_operations,
+            kv_write_operations: self.kv_write_operations,
+            kv_storage_bytes: self.kv_storage_bytes,
+            analytics_engine_points: self.analytics_engine_points,
+            observability_events,
+        }
+    }
+}
+
 /// CF 只对 A/B 两类操作计费；删除/中止类操作免费，不进任何配额也不进合计
 /// （官方 R2 pricing：DeleteObject、DeleteBucket、AbortMultipartUpload 免费）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1411,54 +1458,34 @@ fn make_metric(
 
 pub fn build_current_period_summary(
     quotas: &CloudflareQuotas,
-    workers_requests: u64,
-    workers_cpu_time_us: u64,
-    workers_errors: u64,
-    d1_rows_read: u64,
-    d1_rows_written: u64,
-    d1_read_queries: u64,
-    d1_write_queries: u64,
-    d1_storage_bytes: u64,
-    d1_databases_count: u64,
-    r2_class_a_operations: u64,
-    r2_class_b_operations: u64,
-    r2_operations: u64,
-    r2_storage_bytes: u64,
-    r2_buckets_count: u64,
-    r2_objects_count: u64,
-    kv_read_operations: u64,
-    kv_write_operations: u64,
-    kv_storage_bytes: Option<u64>,
-    kv_namespaces_count: u64,
-    analytics_engine_points: u64,
-    observability_events: Option<u64>,
-    workers_scripts_count: u64,
+    usage: &PeriodUsage,
+    storage: &StorageDetails,
 ) -> CurrentPeriodSummary {
     let workers_requests_item = make_metric(
         "Workers 请求次数",
-        workers_requests as f64,
+        usage.workers_requests as f64,
         quotas.workers_requests,
         "次",
-        |v| format_compact_number(v),
-        |q| format_compact_number(q),
+        format_compact_number,
+        format_compact_number,
     );
 
     let workers_cpu_time_item = make_metric(
         "Workers CPU 耗时",
-        workers_cpu_time_us as f64,
+        usage.workers_cpu_time_us as f64,
         quotas.workers_cpu_time_us,
         "秒",
-        |v| format_cpu_time(v),
-        |q| format_cpu_time(q),
+        format_cpu_time,
+        format_cpu_time,
     );
 
     let workers_scripts_item = make_metric(
         "Workers 部署服务数",
-        workers_scripts_count as f64,
+        storage.workers_scripts_count as f64,
         quotas.workers_scripts,
         "个",
-        |v| format_compact_number(v),
-        |q| format_compact_number(q),
+        format_compact_number,
+        format_compact_number,
     );
 
     let (build_mins, concurrent_builds) = if quotas.workers_scripts <= 100.0 {
@@ -1467,18 +1494,18 @@ pub fn build_current_period_summary(
         (6_000, 6)
     };
 
-    let err_pct = if workers_requests > 0 {
-        (workers_errors as f64 / workers_requests as f64) * 100.0
+    let err_pct = if usage.workers_requests > 0 {
+        (usage.workers_errors as f64 / usage.workers_requests as f64) * 100.0
     } else {
         0.0
     };
     let workers_errors_item = MetricItem {
         name: "Workers 错误与稳定性".into(),
-        value: workers_errors as f64,
+        value: usage.workers_errors as f64,
         quota: 0.0,
         remaining: 0.0,
         percent: err_pct,
-        formatted_value: format_with_commas(workers_errors),
+        formatted_value: format_with_commas(usage.workers_errors),
         formatted_quota: "无错误额度".into(),
         formatted_remaining: format!("{:.2}% 成功率", (100.0 - err_pct).max(0.0)),
         unit: "次".into(),
@@ -1493,58 +1520,58 @@ pub fn build_current_period_summary(
     // D1
     let d1_rows_read_item = make_metric(
         "D1 读取行数",
-        d1_rows_read as f64,
+        usage.d1_rows_read as f64,
         quotas.d1_rows_read,
         "行",
-        |v| format_compact_number(v),
-        |q| format_compact_number(q),
+        format_compact_number,
+        format_compact_number,
     );
 
     let d1_rows_written_item = make_metric(
         "D1 写入行数",
-        d1_rows_written as f64,
+        usage.d1_rows_written as f64,
         quotas.d1_rows_written,
         "行",
-        |v| format_compact_number(v),
-        |q| format_compact_number(q),
+        format_compact_number,
+        format_compact_number,
     );
 
     let d1_storage_item = make_metric(
         "D1 存储容量",
-        d1_storage_bytes as f64,
+        storage.d1_total_bytes as f64,
         quotas.d1_storage_bytes,
         "",
-        |v| format_bytes(v),
-        |q| format_bytes(q),
+        format_bytes,
+        format_bytes,
     );
 
     // R2
     let r2_class_a_item = make_metric(
         "R2 Class A 操作 (写/改/列)",
-        r2_class_a_operations as f64,
+        usage.r2_class_a_operations as f64,
         quotas.r2_class_a,
         "次",
-        |v| format_compact_number(v),
-        |q| format_compact_number(q),
+        format_compact_number,
+        format_compact_number,
     );
 
     let r2_class_b_item = make_metric(
         "R2 Class B 操作 (读/下载)",
-        r2_class_b_operations as f64,
+        usage.r2_class_b_operations as f64,
         quotas.r2_class_b,
         "次",
-        |v| format_compact_number(v),
-        |q| format_compact_number(q),
+        format_compact_number,
+        format_compact_number,
     );
 
     // CF 没有 A+B 合计上限：总数只作展示，不套任何伪配额。
     let r2_operations_item = MetricItem {
         name: "R2 总操作数".into(),
-        value: r2_operations as f64,
+        value: usage.r2_operations as f64,
         quota: 0.0,
         remaining: 0.0,
         percent: 0.0,
-        formatted_value: format_compact_number(r2_operations as f64),
+        formatted_value: format_compact_number(usage.r2_operations as f64),
         formatted_quota: "—".into(),
         formatted_remaining: "—".into(),
         unit: "次".into(),
@@ -1554,40 +1581,40 @@ pub fn build_current_period_summary(
 
     let r2_storage_item = make_metric(
         "R2 存储桶容量",
-        r2_storage_bytes as f64,
+        storage.r2_total_bytes as f64,
         quotas.r2_storage_bytes,
         "",
-        |v| format_bytes(v),
-        |q| format_bytes(q),
+        format_bytes,
+        format_bytes,
     );
 
     // KV
     let kv_read_item = make_metric(
         "KV 读操作",
-        kv_read_operations as f64,
+        usage.kv_read_operations as f64,
         quotas.kv_read_operations,
         "次",
-        |v| format_compact_number(v),
-        |q| format_compact_number(q),
+        format_compact_number,
+        format_compact_number,
     );
 
     let kv_write_item = make_metric(
         "KV 写/删/列操作",
-        kv_write_operations as f64,
+        usage.kv_write_operations as f64,
         quotas.kv_write_operations,
         "次",
-        |v| format_compact_number(v),
-        |q| format_compact_number(q),
+        format_compact_number,
+        format_compact_number,
     );
 
-    let kv_storage_item = match kv_storage_bytes {
+    let kv_storage_item = match usage.kv_storage_bytes {
         Some(bytes) => make_metric(
             "KV 存储容量",
             bytes as f64,
             quotas.kv_storage_bytes,
             "",
-            |v| format_bytes(v),
-            |q| format_bytes(q),
+            format_bytes,
+            format_bytes,
         ),
         // 采不到就明说：绝不显示硬编码的 0 B 冒充实测值。
         None => MetricItem {
@@ -1608,20 +1635,20 @@ pub fn build_current_period_summary(
     // Observability
     let ae_item = make_metric(
         "Analytics Engine 数据点",
-        analytics_engine_points as f64,
+        usage.analytics_engine_points as f64,
         quotas.analytics_engine_points,
         "点",
-        |v| format_compact_number(v),
-        |q| format_compact_number(q),
+        format_compact_number,
+        format_compact_number,
     );
-    let obs_events_item = match observability_events {
+    let obs_events_item = match usage.observability_events {
         Some(events) => make_metric(
             "Observability 日志事件",
             events as f64,
             quotas.observability_events,
             "次",
-            |v| format_compact_number(v),
-            |q| format_compact_number(q),
+            format_compact_number,
+            format_compact_number,
         ),
         // 采集失败时不显示任何数字：绝不回落到请求数冒充日志事件。
         None => MetricItem {
@@ -1649,19 +1676,19 @@ pub fn build_current_period_summary(
         d1_rows_read: d1_rows_read_item,
         d1_rows_written: d1_rows_written_item,
         d1_storage: d1_storage_item,
-        d1_read_queries,
-        d1_write_queries,
-        d1_databases_count,
+        d1_read_queries: usage.d1_read_queries,
+        d1_write_queries: usage.d1_write_queries,
+        d1_databases_count: storage.d1_databases_count,
         r2_class_a_operations: r2_class_a_item,
         r2_class_b_operations: r2_class_b_item,
         r2_operations: r2_operations_item,
         r2_storage: r2_storage_item,
-        r2_buckets_count,
-        r2_objects_count,
+        r2_buckets_count: storage.r2_buckets_count,
+        r2_objects_count: storage.r2_objects_count,
         kv_read_operations: kv_read_item,
         kv_write_operations: kv_write_item,
         kv_storage: kv_storage_item,
-        kv_namespaces_count,
+        kv_namespaces_count: storage.kv_namespaces_count,
         observability_events: obs_events_item,
         analytics_engine_points: ae_item,
         subrequests_limit: 50,
@@ -1735,28 +1762,10 @@ pub fn report(
 
             let summary = build_current_period_summary(
                 &quotas,
-                analytics.workers_requests,
-                analytics.workers_cpu_time_us,
-                analytics.workers_errors,
-                analytics.d1_rows_read,
-                analytics.d1_rows_written,
-                analytics.d1_read_queries,
-                analytics.d1_write_queries,
-                storage.d1_total_bytes,
-                storage.d1_databases_count,
-                analytics.r2_class_a_operations,
-                analytics.r2_class_b_operations,
-                analytics.r2_operations,
-                storage.r2_total_bytes,
-                storage.r2_buckets_count,
-                storage.r2_objects_count,
-                analytics.kv_read_operations,
-                analytics.kv_write_operations,
-                analytics.kv_storage_bytes,
-                storage.kv_namespaces_count,
-                analytics.analytics_engine_points,
-                fetch_observability_events(&client, account_id, api_token, &period).ok(),
-                storage.workers_scripts_count,
+                &analytics.period(
+                    fetch_observability_events(&client, account_id, api_token, &period).ok(),
+                ),
+                &storage,
             );
 
             let ascii_card = generate_ascii_card(&summary);
@@ -1862,28 +1871,32 @@ mod tests {
         let quotas = CloudflareQuotas::for_plan("paid");
         let summary = build_current_period_summary(
             &quotas,
-            3_240_000,
-            48_200_000,
-            1_203,
-            8_720_000_000,
-            11_300_000,
-            1000,
-            200,
-            50_000_000,
-            5,
-            284_000,
-            5000,
-            289_000,
-            800_000,
-            2,
-            8,
-            1000,
-            100,
-            None,
-            0,
-            0,
-            None,
-            12,
+            &PeriodUsage {
+                workers_requests: 3_240_000,
+                workers_cpu_time_us: 48_200_000,
+                workers_errors: 1_203,
+                d1_rows_read: 8_720_000_000,
+                d1_rows_written: 11_300_000,
+                d1_read_queries: 1000,
+                d1_write_queries: 200,
+                r2_class_a_operations: 284_000,
+                r2_class_b_operations: 5000,
+                r2_operations: 289_000,
+                kv_read_operations: 1000,
+                kv_write_operations: 100,
+                kv_storage_bytes: None,
+                analytics_engine_points: 0,
+                observability_events: None,
+            },
+            &StorageDetails {
+                d1_total_bytes: 50_000_000,
+                d1_databases_count: 5,
+                r2_total_bytes: 800_000,
+                r2_buckets_count: 2,
+                r2_objects_count: 8,
+                kv_namespaces_count: 0,
+                workers_scripts_count: 12,
+            },
         );
         let card = generate_ascii_card(&summary);
         assert!(card.contains("WORKERS"));
@@ -2056,28 +2069,32 @@ mod tests {
         let base = |events: Option<u64>| {
             build_current_period_summary(
                 &quotas,
-                11_864,
-                146_093_003,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                None,
-                0,
-                0,
-                events,
-                7,
+                &PeriodUsage {
+                    workers_requests: 11_864,
+                    workers_cpu_time_us: 146_093_003,
+                    workers_errors: 0,
+                    d1_rows_read: 0,
+                    d1_rows_written: 0,
+                    d1_read_queries: 0,
+                    d1_write_queries: 0,
+                    r2_class_a_operations: 0,
+                    r2_class_b_operations: 0,
+                    r2_operations: 0,
+                    kv_read_operations: 0,
+                    kv_write_operations: 0,
+                    kv_storage_bytes: None,
+                    analytics_engine_points: 0,
+                    observability_events: events,
+                },
+                &StorageDetails {
+                    d1_total_bytes: 0,
+                    d1_databases_count: 0,
+                    r2_total_bytes: 0,
+                    r2_buckets_count: 0,
+                    r2_objects_count: 0,
+                    kv_namespaces_count: 0,
+                    workers_scripts_count: 7,
+                },
             )
         };
 
@@ -2165,7 +2182,33 @@ mod tests {
         let quotas = CloudflareQuotas::for_plan("paid");
         let base = |kv: Option<u64>| {
             build_current_period_summary(
-                &quotas, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, kv, 0, 0, None, 1,
+                &quotas,
+                &PeriodUsage {
+                    workers_requests: 1,
+                    workers_cpu_time_us: 1,
+                    workers_errors: 0,
+                    d1_rows_read: 0,
+                    d1_rows_written: 0,
+                    d1_read_queries: 0,
+                    d1_write_queries: 0,
+                    r2_class_a_operations: 0,
+                    r2_class_b_operations: 0,
+                    r2_operations: 0,
+                    kv_read_operations: 0,
+                    kv_write_operations: 0,
+                    kv_storage_bytes: kv,
+                    analytics_engine_points: 0,
+                    observability_events: None,
+                },
+                &StorageDetails {
+                    d1_total_bytes: 0,
+                    d1_databases_count: 0,
+                    r2_total_bytes: 0,
+                    r2_buckets_count: 0,
+                    r2_objects_count: 0,
+                    kv_namespaces_count: 0,
+                    workers_scripts_count: 1,
+                },
             )
         };
 
@@ -2194,28 +2237,29 @@ mod tests {
 
         let free_summary = build_current_period_summary(
             &free_quotas,
-            1000,
-            10000,
-            0,
-            100,
-            10,
-            1,
-            1,
-            1024,
-            1,
-            10,
-            10,
-            20,
-            1024,
-            1,
-            1,
-            10,
-            1,
-            None,
-            1,
-            10,
-            None,
-            5, // 5 scripts deployed
+            &PeriodUsage {
+                workers_requests: 1000,
+                workers_cpu_time_us: 10000,
+                d1_rows_read: 100,
+                d1_rows_written: 10,
+                d1_read_queries: 1,
+                d1_write_queries: 1,
+                r2_class_a_operations: 10,
+                r2_class_b_operations: 10,
+                r2_operations: 20,
+                kv_read_operations: 10,
+                kv_write_operations: 1,
+                ..PeriodUsage::default()
+            },
+            &StorageDetails {
+                d1_total_bytes: 1024,
+                d1_databases_count: 1,
+                r2_total_bytes: 1024,
+                r2_buckets_count: 1,
+                r2_objects_count: 1,
+                kv_namespaces_count: 1,
+                workers_scripts_count: 5, // 5 scripts deployed
+            },
         );
         assert_eq!(free_summary.workers_scripts.value, 5.0);
         assert_eq!(free_summary.workers_scripts.quota, 100.0);
@@ -2226,28 +2270,29 @@ mod tests {
 
         let paid_summary = build_current_period_summary(
             &paid_quotas,
-            1000,
-            10000,
-            0,
-            100,
-            10,
-            1,
-            1,
-            1024,
-            1,
-            10,
-            10,
-            20,
-            1024,
-            1,
-            1,
-            10,
-            1,
-            None,
-            1,
-            10,
-            None,
-            25, // 25 scripts deployed
+            &PeriodUsage {
+                workers_requests: 1000,
+                workers_cpu_time_us: 10000,
+                d1_rows_read: 100,
+                d1_rows_written: 10,
+                d1_read_queries: 1,
+                d1_write_queries: 1,
+                r2_class_a_operations: 10,
+                r2_class_b_operations: 10,
+                r2_operations: 20,
+                kv_read_operations: 10,
+                kv_write_operations: 1,
+                ..PeriodUsage::default()
+            },
+            &StorageDetails {
+                d1_total_bytes: 1024,
+                d1_databases_count: 1,
+                r2_total_bytes: 1024,
+                r2_buckets_count: 1,
+                r2_objects_count: 1,
+                kv_namespaces_count: 1,
+                workers_scripts_count: 25, // 25 scripts deployed
+            },
         );
         assert_eq!(paid_summary.workers_scripts.value, 25.0);
         assert_eq!(paid_summary.workers_scripts.quota, 500.0);

@@ -1,5 +1,6 @@
-//! One-line period summary for local token usage. Narrow panes drop the money
-//! column before they wrap, and a wrapped row never splits an item.
+//! Two-line period summary for local token usage: tokens above, money directly
+//! below in the same columns. A pane that cannot fit all five periods wraps
+//! whole groups (a token row and its money row); no line overflows.
 
 use super::{CYAN, INK, MUTED, columns, compact, money, truncate};
 use crate::model::UsageStats;
@@ -77,82 +78,71 @@ const NARROW: Separator = Separator {
     muted: false,
 };
 
-fn item_spans(item: &SummaryItem, with_cost: bool) -> Vec<Span<'static>> {
-    let mut spans = vec![
-        Span::styled(item.label.clone(), Style::default().fg(MUTED)),
-        Span::raw(" "),
-        Span::styled(
-            item.tokens.clone(),
-            Style::default().fg(INK).add_modifier(Modifier::BOLD),
-        ),
-    ];
-    if with_cost {
-        spans.push(Span::raw(" "));
-        spans.push(Span::styled(
-            item.cost.clone(),
-            Style::default().fg(CYAN).add_modifier(Modifier::BOLD),
-        ));
-    }
-    spans
+fn cell_width(item: &SummaryItem) -> usize {
+    columns(&item.label) + 1 + columns(&item.tokens).max(columns(&item.cost))
 }
 
-fn item_width(item: &SummaryItem, with_cost: bool) -> usize {
-    let base = columns(&item.label) + 1 + columns(&item.tokens);
-    if with_cost {
-        base + 1 + columns(&item.cost)
-    } else {
-        base
-    }
-}
-
-/// One row of whole items, padded out to `width` by widening the separators.
-/// Only a single item wider than the pane can arrive here; it is truncated
-/// whole rather than split.
-fn row(
+fn metrics_row(
     items: &[SummaryItem],
-    with_cost: bool,
+    widths: &[usize],
+    money_row: bool,
     separator: Separator,
     width: usize,
 ) -> Line<'static> {
-    let gaps = items.len().saturating_sub(1);
-    let used = items
-        .iter()
-        .map(|item| item_width(item, with_cost))
-        .sum::<usize>()
-        + columns(separator.text) * gaps;
-    if used > width {
-        let item = &items[0];
-        let text = if with_cost {
-            format!("{} {} {}", item.label, item.tokens, item.cost)
-        } else {
-            format!("{} {}", item.label, item.tokens)
-        };
-        return Line::from(Span::raw(truncate(&text, width)));
-    }
-    let free = width - used;
-    let extra = free.checked_div(gaps).unwrap_or(0);
-    let remainder = free.checked_rem(gaps).unwrap_or(0);
     let mut spans = Vec::new();
     for (index, item) in items.iter().enumerate() {
-        if index > 0 {
-            let pad = extra + usize::from(index - 1 < remainder);
+        let cell = widths[index];
+        let raw_label = if money_row {
+            " ".repeat(columns(&item.label))
+        } else {
+            item.label.clone()
+        };
+        let label = truncate(&raw_label, cell.saturating_sub(1));
+        let raw_value = if money_row {
+            item.cost.clone()
+        } else {
+            item.tokens.clone()
+        };
+        let value = truncate(&raw_value, cell.saturating_sub(columns(&label) + 1));
+        let label_width = columns(&label);
+        let value_width = columns(&value);
+        let color = if money_row { CYAN } else { INK };
+        spans.push(Span::styled(label, Style::default().fg(MUTED)));
+        spans.push(Span::raw(" "));
+        spans.push(Span::styled(
+            value,
+            Style::default().fg(color).add_modifier(Modifier::BOLD),
+        ));
+        let pad = cell.saturating_sub(label_width + 1 + value_width);
+        if pad > 0 {
+            spans.push(Span::raw(" ".repeat(pad)));
+        }
+        if index + 1 < items.len() {
             spans.push(if separator.muted {
-                let left = 1 + pad / 2;
-                let right = 1 + pad - pad / 2;
-                Span::styled(
-                    format!("{}│{}", " ".repeat(left), " ".repeat(right)),
-                    Style::default().fg(MUTED),
-                )
+                Span::styled(separator.text, Style::default().fg(MUTED))
             } else {
-                Span::raw(" ".repeat(columns(separator.text) + pad))
+                Span::raw(separator.text)
             });
         }
-        spans.extend(item_spans(item, with_cost));
     }
-    if gaps == 0 && free > 0 {
-        spans.push(Span::raw(" ".repeat(free)));
+    let used: usize = widths.iter().sum::<usize>()
+        + columns(separator.text) * items.len().saturating_sub(1);
+    if let Some(rest) = width.checked_sub(used)
+        && rest > 0
+    {
+        spans.push(Span::raw(" ".repeat(rest)));
     }
     Line::from(spans)
+}
+
+fn push_group(
+    items: &[SummaryItem],
+    widths: &[usize],
+    width: usize,
+    result: &mut Vec<Line<'static>>,
+) {
+    result.push(metrics_row(items, widths, false, NARROW, width));
+    result.push(metrics_row(items, widths, true, NARROW, width));
 }
 
 pub(super) fn lines(usage: &UsageStats, width: usize) -> Vec<Line<'static>> {
@@ -160,39 +150,38 @@ pub(super) fn lines(usage: &UsageStats, width: usize) -> Vec<Line<'static>> {
         return vec![];
     }
     let totals = items(usage);
-    // First form that fits on one line wins: money before padding before wrap.
-    for (with_cost, separator) in [
-        (true, RULE),
-        (true, WIDE),
-        (true, NARROW),
-        (false, WIDE),
-        (false, NARROW),
-    ] {
-        let used = totals
-            .iter()
-            .map(|item| item_width(item, with_cost))
-            .sum::<usize>()
-            + columns(separator.text) * (totals.len() - 1);
+    // Prefer one pair of rows for all five periods, widest separator first.
+    for separator in [RULE, WIDE, NARROW] {
+        let widths: Vec<usize> = totals.iter().map(cell_width).collect();
+        let used = widths.iter().sum::<usize>()
+            + columns(separator.text) * totals.len().saturating_sub(1);
         if used <= width {
-            return vec![row(&totals, with_cost, separator, width)];
+            return vec![
+                metrics_row(&totals, &widths, false, separator, width),
+                metrics_row(&totals, &widths, true, separator, width),
+            ];
         }
     }
-    // Greedy wrap of whole items, one space between them.
+    // Otherwise wrap whole groups, keeping token and money rows paired.
+    let sep_width = columns(NARROW.text);
     let mut result = Vec::new();
-    let mut current: Vec<SummaryItem> = Vec::new();
+    let mut group: Vec<SummaryItem> = Vec::new();
+    let mut widths: Vec<usize> = Vec::new();
     let mut used = 0usize;
     for item in totals {
-        let item_width = item_width(&item, false);
-        if !current.is_empty() && used + 1 + item_width > width {
-            result.push(row(&current, false, NARROW, width));
-            current.clear();
+        let cell = cell_width(&item).min(width);
+        if !group.is_empty() && used + sep_width + cell > width {
+            push_group(&group, &widths, width, &mut result);
+            group.clear();
+            widths.clear();
             used = 0;
         }
-        used += item_width + usize::from(!current.is_empty());
-        current.push(item);
+        used += cell + usize::from(!group.is_empty()) * sep_width;
+        group.push(item);
+        widths.push(cell);
     }
-    if !current.is_empty() {
-        result.push(row(&current, false, NARROW, width));
+    if !group.is_empty() {
+        push_group(&group, &widths, width, &mut result);
     }
     result
 }

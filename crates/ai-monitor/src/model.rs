@@ -153,11 +153,22 @@ pub struct UsageTotal {
     pub cost: f64,
 }
 
+/// One local hour in the rolling 24-hour token trend.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct HourUsage {
+    /// Local hour of day, 0..=23.
+    pub hour: u8,
+    /// Gross input plus output tokens for that hour.
+    pub tokens: u64,
+}
+
 /// Everything the token page needs, refreshed on its own slow cadence.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct UsageStats {
     /// Rolling 24-hour top six, already ordered by total tokens descending.
     pub models: Vec<ModelUsage>,
+    /// Rolling 24 local hours, oldest first, for the hourly trend panel.
+    pub hourly_24h: Vec<HourUsage>,
     /// Current-month top ten, already ordered by total tokens descending.
     pub month_models: Vec<ModelUsage>,
     pub day_total: UsageTotal,

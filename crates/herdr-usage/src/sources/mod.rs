@@ -887,8 +887,7 @@ pub fn backfill_codex_records(
                             }
                         }
                         let max_k = (i + 8).min(lines.len());
-                        for k in (i + 1)..max_k {
-                            let (tc_start, tc_bytes) = &lines[k];
+                        for (tc_start, tc_bytes) in &lines[(i + 1)..max_k] {
                             if tc_bytes.windows(13).any(|p| p == b"\"token_count\"") {
                                 if let Ok(val) =
                                     serde_json::from_slice::<serde_json::Value>(tc_bytes)

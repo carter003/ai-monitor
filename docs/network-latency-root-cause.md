@@ -1,8 +1,8 @@
 # AI 线路延迟与丢包：调查记录与根因
 
-日期：2026-11-14
+日期：2026-11-14（§1–§9）；2026-12-06 追加 §10–§11
 范围：本机 WSL2 + Windows 11 主机网络路径、`ai-monitor` 线路探测、Codex 真实调用链
-状态：**调查完成，未修改任何配置**；§7 残留风险与建议待执行
+状态：**§1–§9 是历史调查**；§10 的第一版 `rt mtu` 修复于 2026-12-06 应用，但全面复查发现仍依赖目的地址的临时 PMTU 缓存。**§11 已补全公网 IPv4 TCP 冷连接 MSS 修复，并完成 DNS 幂等恢复、闲置 WSL VPN daemon 停用、Windows WPAD 关闭及 IPv4 优先配置与验收。** VPN 服务端 IPv6 转发仍未修复；Windows 地址优先级也不能约束所有应用自带的连接竞速算法，详见 §11。
 
 ---
 
@@ -181,13 +181,17 @@ flowchart TB
 ---
 
 ## 7. 残留风险与建议
+> 本节保留历史状态和建议；当前服务状态、已执行变更及回滚以 §11 为准。
 
-**当前残留风险**：`AmneziaVPN.service` 现在仍是 **enabled + active**，但 `ip link` 里没有 `amn0`、`wg`/`awg` 不在 PATH、`amnezia-mtu.service` 是 disabled/inactive、`resolvectl` 显示 DNS 归网关 `172.19.192.1`。即主机 VPN 生效的同时，WSL 里那个 Linux daemon 还在空跑，且 `amnezia-host-dns.service` 也 enabled——它的 `check_gateway` 带 5s `dig` 超时，失败会 `Restart=on-failure, RestartSec=10s` 重试。下次网络抖动时这套东西可能重新抢 DNS 归属或拉起隧道，造成与第 1 次类似的抖动。
+
+**当前残留风险**：`AmneziaVPN.service` 现在仍是 **enabled + active**，但 `ip link` 里没有 `amn0`、`wg`/`awg` 不在 PATH、`amnezia-mtu.service` 是 disabled/inactive、`resolvectl` 显示 DNS 归网关 `172.19.192.1`。即主机 VPN 生效的同时，WSL 里那个 Linux daemon 还在空跑，且 `amnezia-host-dns.service` 也 enabled——它的 `check_gateway` 带 5s `dig` 超时，失败会 `Restart=on-failure, RestartSec=10s` 重试。
+
+**`amnezia-host-dns.service` 不应 disable**（2026-12-06 更正，原文此处建议反了）。它开机时执行 `amnezia-host-dns sync`，在无 `amn0` 的分支里把 eth0 的 DNS 设为网关 `172.19.192.1` 并挂 `~.`；而 `/etc/wsl.conf` 是 `generateResolvConf = false`，`systemd-resolved` 的全局上游只有 `/etc/systemd/resolved.conf.d/fallback.conf` 里的两个 AliDNS。禁用该单元会让 eth0 退回 AliDNS，见 §10.6 的实测。真实残留风险只有两条：单元的 `Restart=on-failure` + `RestartSec=10s` + `StartLimitIntervalSec=0` 在主机 DNS 代理抖动时形成每 10s 无限重试并重写 eth0 DNS；`AmneziaVPN.service` 驻留 112MB、`Restart=always/RestartSec=1`、监听 `/var/run/amneziavpn/.rzxcyC/s`，任何客户端连上该 socket 都能在 WSL 内拉起隧道，与主机 Wintun 形成双隧道。
 
 建议（按收益）：
 
-1. **保持 VPN 只在 Win11 主机开**；把 WSL 内 `AmneziaVPN.service` / `amnezia-host-dns.service` 停掉并 disable，避免两个隧道栈抢路由与 DNS 归属。
-2. 消除 DNS 尖峰：确认 `systemd-resolved` 上游稳定，避免 `amnezia-wsl-fix` 把 `~.` 抢回隧道。
+1. **保持 VPN 只在 Win11 主机开**。`amnezia-host-dns.service` 保留——它是 DNS 走 Windows 代理（4ms）的唯一来源。`AmneziaVPN.service` 仅在确定「以后绝不在 WSL 内开隧道」时才 `systemctl disable --now`，代价是失去 WSL 内隧道能力。
+2. 消除 DNS 尖峰：确认 `systemd-resolved` 上游稳定，避免 `amnezia-wsl-fix` 把 `~.` 抢回隧道（`amn0` 不存在时该分支不执行）。
 3. 观测层：`--max-time 5` 与 `execute` 的 5s 硬超时在有损链路上偏紧，会把"慢但成功"记成失败；只影响读数，不影响根因。
 4. 重新 `cargo build --release` + `install.sh`，让面板与源码（3 条线路）一致。
 
@@ -234,3 +238,273 @@ ip route; ip link show eth0; resolvectl status
 | 主机 VPN 配置 | `~/.config/AmneziaVPN.ORG/AmneziaVPN.conf`；`AmneziaVPN` Wintun 适配器 |
 | Codex 真实链路 | `~/.codex/config.toml`、`~/.codex-chatgpt-web/config.json`、`tunnel/profiles/*.yaml`、`diagnostics/browser-turns/`、tunnel 日志 |
 | 运行态 | `/proc/net/snmp`、`/proc/net/netstat`、`ip -s link`、`ss -tlnp`、journalctl |
+
+---
+
+## 10. 2026-12-06 复测：非对称 MSS/PMTU 黑洞（新根因）
+
+日期：2026-12-06
+现象：AI 线路面板 Codex 建连 4581ms / 响应 4697ms / 连通率 93.3%，OpenCode Go 70.0%，SuperGrok 86.7%，**AGY 100% 超时、连通率 0.0%**。
+结论：**不是线路差、不是探测地址错、不是丢包**——是 WSL 侧的**非对称 MSS/PMTU 黑洞**。与 §1–§9 的「ISP 国际出口丢包」是不同机制。
+
+### 10.1 线路本身健康
+
+| 项 | 实测 |
+|---|---|
+| ping 1.1.1.1（20 包） | **0% 丢包**，RTT 77.1/79.2/84.7ms |
+| DNS（走 `172.19.192.1`） | 3–5ms |
+| TCP connect（4 条线路） | 0.079–0.085s，无 SYN RTO 尖峰 |
+| 主机 Windows `curl.exe` 同一端点 | TLS 0.83s（chatgpt）、0.56s（cloudflare）、**antigravity.google 200** |
+| 内核重传计数（受控窗口） | `RetransSegs` 增量 ≈0 |
+
+### 10.2 延迟全部落在 TLS 第一个入站字节
+
+| 目标 | 默认（`advmss:1448`） | 套接字限定 advmss ≤1336 |
+|---|---|---|
+| chatgpt.com | TLS 首字节 **4.44–4.55s** | **0.086s** |
+| opencode.ai | 4.59–4.72s，偶发 `CODE=000` | 0.087s |
+| cli-chat-proxy.grok.com | 4.62–4.93s | 0.087s |
+| antigravity.google | **5s 超时，5/5 curl 全失败** | **0.085s** |
+
+- 1.36MB HTTPS 下载：默认 **7.05s** / 限定 MSS 后 **0.82s**（首字节 4.48s vs 0.085s）。
+- **出站方向完全正常**：4000 字节 HTTP POST 首字节 0.08s，与 MSS 无关。
+- 无 IPv6 路由（`ip -6 route get` → `Network is unreachable`），curl 每次先试两个 IPv6 地址再回落（`Immediate connect fail`）；不是延迟来源。
+
+### 10.3 机制
+> 本节的初始机制推断已由 §11 的线上 SYN/ICMP 抓包补充、更正。不能用 `ss advmss` 代替实际 SYN MSS，也不能用 `Icmp:InParmProbs` 判断是否收到 fragmentation-needed。
+
+
+```mermaid
+flowchart LR
+  A["WSL eth0<br/>MTU 1500 → advmss 1448"] --> B["Hyper-V NAT<br/>vEthernet MTU 1500"]
+  B --> C["主机 AmneziaVPN<br/>Wintun MTU 1376"]
+  C --> D["Cloudflare anycast"]
+  D -->|较大的 SYN MSS 允许<br/>入站包超过 1376| C
+  C -.->|入站 PTB 反馈路径<br/>当时未抓包确认| B
+```
+
+- 当时出站路由缓存已经是 `mtu 1376`，`ss` 显示发送 `mss:1324`、`advmss:1448`。这两个套接字字段不是出站 SYN 的抓包读数，不能据此断言线上通告值。
+- 过大的 SYN MSS 会允许远端发送超过 VPN MTU 的入站包；已经建立的连接不会因本地后来学到 PMTU 而重新协商 SYN MSS。`[INFERENCE]` 当时数秒延迟与远端重传、缩小报文一致，但未直接抓到远端路径上的 PTB 丢失，不能把它记为已证实事实。§11 后续抓包已证实：冷 SYN MSS1460，网关返回 MTU1376 的 ICMP 后，新连接 SYN 才降为1336。
+- 判定证据：把套接字通告 MSS 限到 ≤1336 时握手立刻 0.086s；`TCP_MAXSEG=1324/1336/1340` 全有效，`1400/1448` 全失败（与内核实际 `mss:` 字段对应：`advmss:1448` 失败、`advmss:1312/1324` 成功）。`TCP_NODELAY`、`SO_RCVBUF`、发送前 sleep 均无效 → 排除 Nagle/窗口因素。
+- 当时 `Icmp:InParmProbs` 增量0、`ip -s link` 无丢包，只能说明对应计数未增长；**不足以确认没有 ICMP fragmentation-needed 或判定静默丢弃的位置**。
+- 主机侧 `ping -l 1372 -f` 需分片、`-l 1340` 通过；WSL 侧 `ping -M do -s 1372` → `sendmsg: Message too long`（路由缓存已生效）。方向不对称正是「出站正常、入站黑洞」的原因。
+
+### 10.4 与 §4「健康」那次的差异
+
+§4.4 记录 WSL `eth0` MTU 被 clamp 到 **1300**，advmss 自动收缩，所以没有这个问题。本次 `eth0` 是 **1500**：vNIC 重建后 clamp 消失，而 `amnezia-mtu.service` 的 `ExecStart=/sbin/ip link set amn0 mtu 1300` 改的是**不存在的 `amn0`**，对 eth0 无效，且该单元是 disabled。主机侧 Wintun 有 MSS clamp，Hyper-V NAT 没有——这是「主机 curl 正常、WSL 慢 50 倍」的分界。
+
+### 10.5 第一版修复（2026-12-06 10:13；冷路径缺口见 §11）
+
+`iptables` 未安装（候选 `1.8.11-2` 可装，内核 `xt_tcpmss.ko`/`iptable_mangle.ko` 已在），但 `/etc/nftables.conf` 与 `nftables.service` 已存在，`nft` 1.1.3 可用。**零新文件方案**：往现有 `/etc/nftables.conf` 追加一个声明式表，`rt mtu` 自适应路径 MTU：
+
+```sh
+sudo tee -a /etc/nftables.conf >/dev/null <<'EOF'
+
+table inet mssfix {
+	chain out {
+		type route hook output priority mangle; policy accept;
+		tcp flags syn tcp option maxseg size set rt mtu
+	}
+}
+EOF
+sudo systemctl enable --now nftables
+```
+
+实际应用后 `/etc/nftables.conf` 的 `table inet mssfix` 与 `table inet filter` 并存；`nftables.service` 为 `enabled` + `active (exited)`，`ExecStart=/usr/sbin/nft -f /etc/nftables.conf` 的 `status=0/SUCCESS` → WSL 重启自动加载，无需额外 unit。
+
+修复后实测（15 次探测，零失败）：
+
+| 线路 | TLS（修复前） | TLS（修复后） | HTTP |
+|---|---|---|---|
+| Codex | 4.58–4.71s | **0.168–0.185s** | 405 |
+| OpenCode Go | 4.59–4.72s，偶发 `CODE=000` | **0.169–0.174s** | 404 |
+| SuperGrok | 4.62–4.93s | **0.168–0.176s** | 405 |
+| AGY | 5s 超时，5/5 失败 | **0.181–0.262s** | **200** |
+
+TCP 仍 0.081–0.095s、DNS 2–5ms（AGY 首次 94ms 是解析未缓存）。握手段从 ~4.6s 降到 1 次 RTT 量级，证实那 4.4s 全部是入站 MSS 黑洞。
+
+`ss -ti` 里 `advmss:1448` 仍在——那是路由属性，改写发生在 nft 的 `route output` 钩子作用于 SYN 的 TCP option，内核协商出的 `mss:` 已是 1324（`pmtu:1376`）。
+
+当时未采用的方案：修改默认路由的 `advmss` 或降低 eth0 MTU；后者同时影响局域网。`iptables TCPMSS --clamp-mss-to-pmtu` 与第一版 `rt mtu` 一样依赖已知 PMTU，不能在当前冷路由 MTU1500 时保证首个 SYN 足够小，不能再视为冷路径的完整等效修复。
+
+### 10.6 DNS 上游实测（更正 §7 的建议）
+
+| 上游 | dig `chatgpt.com A` |
+|---|---|
+| `172.19.192.1`（Windows DNS 代理，`amnezia-host-dns` 设置） | **4ms** ×3 |
+| `223.5.5.5`（`fallback.conf`） | 79–83ms |
+| `119.29.29.29`（`fallback.conf`） | 107–151ms |
+
+当前 `resolvectl`：Global DNS `223.5.5.5 119.29.29.29`（`fallback.conf`），`Link 2 (eth0)` DNS `172.19.192.1` + `DNS Domain: ~.`——后者由 `amnezia-host-dns sync` 的无 `amn0` 分支写入。**禁用 `amnezia-host-dns.service` 会让每次解析多 75–150ms**，所以 §7 原文「disable」的建议是反的。
+
+`amnezia-host-dns` 的两条分支：`amn0` 不存在 → eth0 走网关代理（当前）；`amn0` 存在 → `resolvectl dns amn0 1.1.1.1 1.0.0.1` + `domain amn0 '~.'` + `domain eth0 ''`，即 §4.2 里 271–283ms、故障期 5.34s 尖峰的那条路径。当前 `ip link show amn0` → `Device "amn0" does not exist`，该分支不会执行。
+
+`AmneziaVPN.service` 实测：PID 182、`active (running)`、驻留 **112.1MB**、`Restart=always / RestartSec=1`、`NRestarts=0`、监听 `/var/run/amneziavpn/.rzxcyC/s`、日志持续 `Failed to connect to the network manager via system dbus`。它不会自行建 `amn0`（`~/.config/AmneziaVPN.ORG/AmneziaVPN.conf` 无 autoconnect 键；`~/.config/amneziawg/amn0.conf` 与 `.bak` 仅为静态文件，mtime 2026-09-24）。`amnezia-host-dns.service`：`Restart=on-failure`、`RestartSec=10s`、`StartLimitIntervalSec=0`（无限重试）、`PartOf=systemd-resolved`、`StartLimitBurst=5`。
+
+### 10.7 面板数字对应的读法
+
+- 「建连 4581ms」= 4.4–4.7s 的 TLS 首字节，**不是** RTT 差（TCP 0.080s）。
+- 「响应 4697ms」= `%{time_starttransfer}`，含建连的累计值（`network.rs:179`）。
+- 「连通率 93.3/70.0/86.7%」= `--max-time 5`（`network.rs:167`）与 `execute` 的硬超时 `MIN_INTERVAL=5s`（`network.rs:28`、`network.rs:275`）偶尔兜不住 4.4s+ 的握手 → 记成失败。
+- **AGY 0.0% 不是地址错**：34.111.134.1 可 ping（76ms）、443 可连、主机侧 `curl.exe` 返回 200，仅 WSL 内默认 MSS 必然超时。
+- 源码 `network.rs:15-27` 现在是 **4 条线路**（含 `AGY` → `https://antigravity.google/`），已安装二进制 `~/.local/bin/ai-monitor`（2026-12-06 08:49 构建，PID 15485）与之一致——§2 里「旧二进制含第 4 行」的说法已过期。
+
+### 10.8 复现命令（本节专用）
+
+```sh
+# 默认 vs 限定通告 MSS 的握手首字节对比
+python3 - <<'PY'
+import socket,ssl,time
+def trial(ip,host,ms):
+    s=socket.socket(); s.settimeout(9)
+    if ms: s.setsockopt(socket.IPPROTO_TCP,2,ms)
+    try: s.connect((ip,443))
+    except Exception: s.close(); return 'conn-fail'
+    adv=s.getsockopt(socket.IPPROTO_TCP,2); t1=time.time()
+    ctx=ssl.create_default_context(); inb,outb=ssl.MemoryBIO(),ssl.MemoryBIO()
+    o=ctx.wrap_bio(inb,outb,server_hostname=host); first=None
+    try:
+        while True:
+            try: o.do_handshake(); break
+            except ssl.SSLWantReadError:
+                d=outb.read()
+                if d: s.sendall(d)
+                r=s.recv(65536)
+                if not r: break
+                inb.write(r)
+                if first is None: first=round(time.time()-t1,3)
+    except Exception: s.close(); return f'advmss={adv} TIMEOUT'
+    s.close(); return f'advmss={adv} first={first}'
+for host,ip in [("chatgpt.com","104.18.32.47"),("antigravity.google","34.111.134.1")]:
+    print(host,"default:",trial(ip,host,None),"clamp:",trial(ip,host,1324))
+PY
+
+# 路径 PMTU 与通告 MSS 不对称
+ip route get 104.18.32.47                      # cache ... mtu 1376
+ss -ti state established '( dport = :443 )' | grep -oE 'advmss:[0-9]+|mss:[0-9]+|pmtu:[0-9]+'
+ping -c 1 -W 1 -M do -s 1372 104.18.32.47      # sendmsg: Message too long
+/mnt/c/Windows/System32/ping.exe -n 2 -l 1372 -f 104.18.32.47
+
+# DNS 上游对比
+for s in 172.19.192.1 223.5.5.5 119.29.29.29; do dig "@$s" +time=2 +tries=1 chatgpt.com A | grep 'Query time'; done
+```
+
+## 11. 2026-12-06 全面复查与第二轮修复
+
+### 11.1 确认第一版修复的缓存依赖
+
+实际链路为 WSL NAT → Windows 主机 → AmneziaVPN MTU1376；WSL vNIC、Hyper-V 与 WLAN 的 MTU1500 本身正常。Windows 开启站点分流，部分目标按更具体路由从 WLAN 直连，不是所有流量都经过 VPN。
+
+第一版规则的 `rt mtu` 使用当前路由知识。对没有 PMTU 缓存的目的地址，路由仍是1500，首个 SYN 仍通告 MSS1460。TLS ClientHello 出站遇到瓶颈后，网关会返回 fragmentation-needed/MTU1376；这时本地学到的 PMTU 对后续发送有效，却无法修改已经发出的 SYN 通告。
+
+本轮直接抓到了出站 SYN 和网关 ICMP，且同时进行了小 MSS 对照；没有清空全机路由缓存，也没有关闭规则来复现故障。
+
+| 条件 | 线上 SYN MSS | TLS 握手阶段 |
+|---|---:|---:|
+| 第一版，IANA 冷路由 | 1460 | 4531ms |
+| 第一版，同目标套接字限定1200 | 1200 | 91ms |
+| 第一版，学到 PMTU 后的新连接 | 1336 | 85ms |
+| 第二版，IANA 冷路由 | 1336 | 85.2ms |
+| 第二版，Python 冷路由 | 1336 | 84.3ms |
+
+IANA 前后是同一目的地址；Python 域名两轮选中的地址不同，不用它作严格的逐地址性能对比。以上是短样本，不代表长期可用性保证。
+
+### 11.2 公网 TCP 首个 SYN 的持久修复
+
+在 `/etc/nftables.conf` 的既有 `mssfix` 输出链中保留 `rt mtu`，再追加以下限制：
+
+```nft
+oifname "eth0" ip daddr != { 10.0.0.0/8, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16 } tcp flags syn tcp option maxseg size > 1336 tcp option maxseg size set 1336
+```
+
+- 上限1336来自当前主机 VPN MTU1376减去 IPv4/TCP 基本头部；TCP timestamps 会使实际数据段进一步缩小。
+- 只降低更大的公网 IPv4 TCP SYN MSS，不抬高应用选择的小值；继续服从更小的已知 PMTU。
+- 私网、loopback、link-local 不受新增固定上限影响；不降低 eth0/WLAN/Hyper-V 的接口 MTU。
+- 公网直连的分流目标也会采用该保守上限，这是无需同步 Windows 分流路由即可保证冷连接安全的取舍。私网 VPN 目标不在新增固定上限的覆盖范围内。
+- 不改变 UDP/QUIC；也不是任意未来 VPN MTU 的自动发现方案。VPN MTU若降低，需要同步核对上限。
+- 生效时通过同一个 nft 事务删除并重建**仅 `mssfix` 表**；没有 reload 含 `flush ruleset` 的完整配置，也没有触碰其他运行中表。原 `nftables.service` 保持开机启用。
+
+最终抓包验收覆盖：两个无 PMTU 缓存的目的地址、默认 MSS、应用指定1200、应用指定1440、热连接，以及私网目标。观察值分别满足公网1336、保留1200、大值降为1336、私网1460；所有公网 TLS 证书验证及 HTTP 交换成功。`nft --check --file /etc/nftables.conf` 通过。
+
+### 11.3 DNS 改为幂等同步与低频自动恢复
+
+保留 `/usr/local/libexec/amnezia-host-dns` 对 Windows 网关 DNS 的管理，不迁移解析后端，不重启 `systemd-resolved`：
+
+- 用直接 `dig @gateway` 检查 NOERROR和实际 A记录，不能只检查 ANSWER 标题或 CNAME；网关失败时退出，保留既有配置。
+- 删除会命中 `/etc/hosts` 的 `resolvectl query copilot.tencent.com`“验证”。直接 dig 不读取该 hosts 映射。
+- DNS、default-route、domain逐项读取比较，仅修复漂移；无 `amn0` 时保持 eth0 的网关 DNS及 `~.`，有 `amn0` 时保留原 VPN DNS 归属。
+- 服务不再无限每10秒重试，也不保留 `RemainAfterExit`。新增 `amnezia-host-dns.timer`，每次完成后约一分钟重新检查，`AccuracySec=5s`，单次服务超时20秒。
+- 服务和 timer 均 enabled；oneshot 完成后 `inactive/dead`、`Result=success` 是预期，timer 应为 `active/waiting`。resolved 重启或启动时网络未就绪后，可由后续 tick 自动恢复。
+
+隔离测试通过：网关失败、空答复、仅 CNAME、SERVFAIL 均不改配置；连续正常同步不重复写；无隧道、有隧道、resolved 链路状态丢失及 `prepare-vpn` 均保持正确归属和幂等性。实际加速的 systemd timer fixture 还验证了失败后自动再检查、恢复后写入一次、后续 tick 只读；无服务重启循环。fixture 和瞬态 unit 已删除。
+
+最终真实检查：`bash -n`、service/timer 的 `systemd-analyze verify`、helper `check`、连续两次 `sync` 均通过；eth0 仍为网关 DNS、`~.` 和 default-route=yes。
+
+本轮没有改变 Windows NAT DNS代理本身：直接 TCP53 不通及 EDNS能力不完整的限制仍在。普通UDP解析通过；恢复逻辑修复不能被写成DNS后端协议能力已经修复。
+
+### 11.4 闲置 WSL VPN 与 Windows 配置
+
+1. 确认没有 `amn0` 后，执行 `systemctl disable --now AmneziaVPN.service`。仅停用 WSL 内闲置 daemon，保留软件和隧道配置，保留 DNS helper；Windows VPN 没有停止或重启。
+2. 通过 WinINET 的 `INTERNET_OPTION_PER_CONNECTION_OPTION` API关闭当前用户 WPAD 自动检测，并通知设置变化。有效 WinINET Flags/UiFlags由9变为1；WinHTTP用户及高级配置的 AutoDetect均为false，代理及PAC仍未启用。其他已有连接的配置字节保持不变。
+3. 经一次正常 UAC，将 Windows `::ffff:0:0/96` 的优先级从35改为45，label仍为4；IPv6 `::/0` 仍40、loopback仍50。ActiveStore与PersistentStore均已验证；没有改变 IPv6 绑定、默认路由、VPN分流或kill switch。
+
+**IPv4优先的范围与限制：** Windows原生 `.NET Dns.GetHostAddresses` 对两个双栈域名均返回 IPv4在前，证明默认地址排序已改变；IPv6仍保留。Windows自带 curl 的连接竞速仍先尝试 IPv6，再约200ms后尝试 IPv4，不能宣称该设置消除了所有程序的 IPv6 回退。强制 IPv6 的公网失败没有被修复；没有服务端入口，不猜测服务器身份、不连接其他 SSH 主机、不通过全局禁用 IPv6掩盖此限制。
+
+站点分流和关闭的 kill switch 是现有策略，未擅自改变；没有把 DNS/WPAD 设置变更宣称为已证明“无泄漏”。
+
+### 11.5 最终端到端验收
+
+以下均在生产配置修改完成后执行，无认证 HEAD，不调用模型：
+
+| 端点 | WSL TLS完成/首字节 | Windows TLS完成/首字节 | HTTP |
+|---|---:|---:|---:|
+| Codex | 175/309ms | 415/550ms | 405 |
+| OpenCode Go | 175/496ms | 590/910ms | 404 |
+| SuperGrok | 174/495ms | 578/888ms | 405 |
+| AGY | 263/348ms | 187/276ms | 200 |
+
+本表时间从请求开始累计，包含DNS；AGY 的 WSL样本含94ms未缓存解析。两侧四端点共8次均完成证书校验并收到HTTP；404/405不等于真实模型功能验证。Windows部分请求仍含前述IPv6竞速等待。
+
+- Windows → WSL地址和 localhost 转发均完成临时 TCP服务的实际数据交换。
+- WSL → 家庭网关、公网对照各5包，均5/5收到；网关不应答ICMP不是断链判据。
+- stub及Windows网关DNS查询均NOERROR。
+- 一次256KiB HTTPS下载、一次4KiB HTTPS上传均HTTP200、证书校验通过；这是连通验收，不是带宽上限。
+- Windows VPN连接仍为Connected、MTU1376；`systemd-resolved`持续运行，没有执行 VPN、WSL或resolved重启。
+
+尚未验证或修复：VPN服务器内部配置、IPv6转发及真实UDP远端/underlay；管理员限制下未取得的HNS内部策略及Wi-Fi信号；长时间流式连接、低频瞬态建连失败和QUIC。此前对照站点的首次TCP建连超时仍未归因，不用本轮短样本宣称已消失。
+
+### 11.6 备份与回滚
+
+**WSL MSS及daemon状态**：`/var/backups/ai-monitor-network/20261206-110133`。回滚前先确认之后没有其他持久配置变更；root shell中只恢复本表，不flush其他运行规则：
+
+```sh
+set -e
+b=/var/backups/ai-monitor-network/20261206-110133
+{ printf 'delete table inet mssfix\n'; awk '/^table inet mssfix \{/{p=1} p' "$b/nftables.conf"; } | nft -f -
+install -o root -g root -m 0644 "$b/nftables.conf" /etc/nftables.conf
+# 仅在确实需要恢复 WSL 内 VPN 后台时执行：
+systemctl enable --now AmneziaVPN.service
+```
+
+**DNS**：`/var/backups/amnezia-host-dns-20261206T110154`。root shell：
+
+```sh
+b=/var/backups/amnezia-host-dns-20261206T110154
+systemctl disable --now amnezia-host-dns.timer
+install -o root -g root -m 0755 "$b/usr/local/libexec/amnezia-host-dns" /usr/local/libexec/amnezia-host-dns
+install -o root -g root -m 0644 "$b/etc/systemd/system/amnezia-host-dns.service" /etc/systemd/system/amnezia-host-dns.service
+rm /etc/systemd/system/amnezia-host-dns.timer
+systemctl daemon-reload
+systemctl restart amnezia-host-dns.service
+```
+
+**Windows**：持久资产位于 `%LOCALAPPDATA%\AI-Monitor\network-remediation\20261206-110219`，不依赖 Temp目录。WPAD备份、原注册表导出、IPv4 active/persistent策略快照和还原脚本均保留在该目录，未放入仓库。
+
+普通 PowerShell回滚WPAD；IPv4优先回滚需提升的 PowerShell：
+
+```powershell
+$d=Join-Path $env:LOCALAPPDATA 'AI-Monitor\network-remediation\20261206-110219'
+& "$d\wpad.ps1" -Action Restore
+# 以下命令在提升的 PowerShell中执行，仅恢复本轮修改的一个前缀：
+& "$d\ipv4-preference.ps1" -Action Restore
+```

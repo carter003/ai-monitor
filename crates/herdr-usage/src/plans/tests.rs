@@ -607,9 +607,12 @@ fn missing_ledgers_degrade_to_empty_samples_without_panicking() {
 // 夹具
 // ---------------------------------------------------------------------------
 
+/// 一行 `usage_history`：(provider, limit_id, account_key, email, used_fraction,
+/// resets_at, recorded_at)。元组别名让 `write_ledger` 的签名保持可读。
+type LedgerRow<'a> = (&'a str, &'a str, &'a str, Option<&'a str>, f64, i64, i64);
+
 /// 一份与 omp 一致的 `usage_history`（12 列）及其若干行。
-fn write_ledger(path: &Path, rows: &[(&str, &str, &str, Option<&str>, f64, i64, i64)]) {
-    // (provider, limit_id, account_key, email, used_fraction, resets_at, recorded_at)
+fn write_ledger(path: &Path, rows: &[LedgerRow<'_>]) {
     let connection = Connection::open(path).expect("open ledger");
     connection
         .execute_batch(

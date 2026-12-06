@@ -333,6 +333,10 @@ mod tests {
     use super::*;
     use crate::event::{ModelSource, UsageEvent};
 
+    /// `usage_hourly` 的一行：(day, hour, model, tokens, events, cost_usd,
+    /// input_total)。独立命名只为让测试里的 `Vec<_>` 声明保持可读。
+    type HourlyRow = (String, i64, String, i64, i64, Option<f64>, i64);
+
     fn event(id: &str, at: i64) -> ParsedEvent {
         ParsedEvent {
             event_id: id.to_owned(),
@@ -538,7 +542,7 @@ mod tests {
             .expect("present");
         assert_eq!(watermark, current_hour_start.to_string());
 
-        let rows: Vec<(String, i64, String, i64, i64, Option<f64>, i64)> = {
+        let rows: Vec<HourlyRow> = {
             let mut stmt = connection
                 .prepare("SELECT day, hour, model, tokens, events, cost_usd, input_total FROM usage_hourly ORDER BY day, hour, model")
                 .expect("prepare");

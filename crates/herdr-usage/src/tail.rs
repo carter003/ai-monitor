@@ -69,7 +69,6 @@ pub fn read_appended(path: &Path, tail: &mut FileTail, size: u64) -> std::io::Re
     let bytes = read_range(path, tail.offset, end)?;
     let prefix = std::mem::take(&mut tail.residue);
     let start = tail.residue_start;
-    tail.residue_start = start;
     split_lines(
         start,
         &prefix,

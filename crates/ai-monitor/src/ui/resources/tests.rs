@@ -73,7 +73,7 @@ fn normal_panel_matches_the_approved_groups_and_column_order() {
         "CPU 趋势",
         "峰值 42.0%",
         "最近 44 次采样",
-        "0–50%",
+        "0–100%",
     ] {
         assert!(text.contains(value), "missing {value}:\n{text}");
     }
@@ -90,8 +90,11 @@ fn normal_panel_matches_the_approved_groups_and_column_order() {
     assert!(line(&buffer, 13).contains("06"));
     assert!(line(&buffer, 13).contains("12"));
     assert!(line(&buffer, 14).contains("CPU 趋势"));
-    assert!(line(&buffer, 15).contains('▄'));
-    assert!(line(&buffer, 16).contains('█'));
+    assert!(line(&buffer, 15).chars().all(|c| matches!(c, '│' | ' ')));
+    assert!(line(&buffer, 16).contains('▂'));
+    assert_eq!(buffer[(2, 16)].symbol(), "─");
+    assert!(line(&buffer, 17).contains('▄'));
+    assert!(line(&buffer, 17).contains('█'));
     assert!(line(&buffer, 18).contains("最近 44 次采样"));
 }
 
@@ -218,8 +221,9 @@ fn history_peak_and_count_describe_the_visible_samples_only() {
     assert!(text.contains("峰值 3.0%"));
     assert!(!text.contains("99.0%"));
     assert!(text.contains("最近 44 次采样"));
-    assert!(text.contains("0–5%"));
-    assert_eq!(buffer[(45, 17)].symbol(), "█");
+    assert!(text.contains("0–100%"));
+    assert_eq!(buffer[(45, 17)].symbol(), "▁");
+    assert_eq!(buffer[(45, 16)].symbol(), "─");
 }
 
 #[test]
@@ -229,10 +233,20 @@ fn startup_history_is_right_aligned() {
         ..fixture()
     };
     let buffer = render(&stats, 48, 20);
-    assert_eq!(buffer[(2, 17)].symbol(), " ");
-    assert_eq!(buffer[(41, 17)].symbol(), " ");
+    for (x, y, symbol) in [
+        (2, 15, " "),
+        (2, 16, "─"),
+        (2, 17, " "),
+        (41, 15, " "),
+        (41, 16, "─"),
+        (41, 17, " "),
+    ] {
+        assert_eq!(buffer[(x, y)].symbol(), symbol, "{x},{y}");
+    }
     for x in 42..46 {
-        assert_eq!(buffer[(x, 17)].symbol(), "█");
+        assert_eq!(buffer[(x, 15)].symbol(), " ");
+        assert_eq!(buffer[(x, 16)].symbol(), "─");
+        assert_eq!(buffer[(x, 17)].symbol(), "▁");
     }
 }
 
@@ -279,19 +293,15 @@ fn rendering_stays_inside_an_offset_panel() {
 }
 
 #[test]
-fn panel_height_reserves_remote_space_after_local_metrics_fit() {
-    assert_eq!(height(39, 48, 12), 20);
-    assert_eq!(height(23, 32, 12), 14);
-    for body in [0, 1, 8, 12, 23, 39, 69] {
-        for count in [0, 1, 12, 192, usize::MAX] {
-            let local = height(body, 48, count);
-            assert!(local <= body);
-            assert!(local >= MIN_LOCAL_HEIGHT.min(body));
-            if body >= MIN_LOCAL_HEIGHT + 9 {
-                assert!(local <= body - 9);
-            }
-        }
-    }
+fn chrome_rows_cover_borders_metrics_cores_and_the_trend_frame() {
+    assert_eq!(MIN_PLOT_ROWS as usize + 2, HISTORY_HEIGHT);
+    assert_eq!(chrome_rows(48, 12, false, false), 17);
+    assert_eq!(chrome_rows(48, 4, false, false), 13);
+    assert_eq!(chrome_rows(48, 4, true, false), 14);
+    assert_eq!(chrome_rows(48, 4, true, true), 15);
+    assert_eq!(chrome_rows(48, 0, false, false), 12);
+    assert_eq!(chrome_rows(28, 12, false, false), 23);
+    assert_eq!(chrome_rows(48, usize::MAX, false, false), u16::MAX);
 }
 
 #[test]
@@ -377,30 +387,32 @@ fn a_nine_row_remote_panel_keeps_the_failure_reason_beside_stale_metrics() {
 }
 
 #[test]
-fn history_dynamic_scale_adapts_to_peak() {
-    for (peak, expected_scale) in [
-        (0., "0–5%"),
-        (3.4, "0–5%"),
-        (5., "0–10%"),
-        (9., "0–10%"),
-        (12., "0–15%"),
-        (22., "0–30%"),
-        (30., "0–40%"),
-        (42., "0–50%"),
-        (55., "0–65%"),
-        (70., "0–80%"),
-        (90., "0–100%"),
-        (100., "0–100%"),
-    ] {
+fn history_scale_is_fixed_at_one_hundred_percent() {
+    for peak in [0., 3.4, 5., 42., 100.] {
         let stats = SystemStats {
             cpu_history: std::iter::repeat_n(peak, 20).collect(),
             ..fixture()
         };
-        let buffer = render(&stats, 48, 20);
         assert!(
-            text_of(&buffer).contains(expected_scale),
-            "peak {peak} expected {expected_scale}"
+            text_of(&render(&stats, 48, 20)).contains("0–100%"),
+            "peak {peak}"
         );
+    }
+    let half = SystemStats {
+        cpu_history: std::iter::repeat_n(50., 44).collect(),
+        ..fixture()
+    };
+    let buffer = render(&half, 48, 20);
+    assert_eq!(buffer[(45, 15)].symbol(), " ");
+    assert_eq!(buffer[(45, 16)].symbol(), "▄");
+    assert_eq!(buffer[(45, 17)].symbol(), "█");
+    let full = SystemStats {
+        cpu_history: std::iter::repeat_n(100., 44).collect(),
+        ..fixture()
+    };
+    let buffer = render(&full, 48, 20);
+    for y in 15..18 {
+        assert_eq!(buffer[(45, y)].symbol(), "█");
     }
 }
 
@@ -430,25 +442,23 @@ fn cpu_section_dividers_are_solid_and_uniform_to_the_suffix() {
 #[test]
 fn fractional_cpu_samples_have_distinct_heights() {
     let stats = SystemStats {
-        cpu_history: [3.1, 3.4, 3.7].into(),
+        cpu_history: [4.2, 12.5, 20.8].into(),
         ..fixture()
     };
     let buffer = render(&stats, 48, 20);
-    assert!(text_of(&buffer).contains("峰值 3.7%"));
-    assert!(text_of(&buffer).contains("0–5%"));
-    // All three values used to round to only two integers before rendering.
-    assert_eq!(buffer[(43, 16)].symbol(), "▇");
-    assert_eq!(buffer[(44, 16)].symbol(), "█");
-    assert_eq!(buffer[(45, 15)].symbol(), "▂");
-    for x in 43..46 {
-        assert_eq!(buffer[(x, 17)].symbol(), "█");
+    assert!(text_of(&buffer).contains("峰值 20.8%"));
+    assert!(text_of(&buffer).contains("0–100%"));
+    for (x, symbol) in [(43, "▁"), (44, "▃"), (45, "▅")] {
+        assert_eq!(buffer[(x, 15)].symbol(), " ");
+        assert_eq!(buffer[(x, 16)].symbol(), "─");
+        assert_eq!(buffer[(x, 17)].symbol(), symbol);
     }
 }
 
 #[test]
 fn history_uses_all_eight_subcell_levels() {
     let stats = SystemStats {
-        cpu_history: (0..=8).map(|n| f64::from(n) * 5. / 16.).collect(),
+        cpu_history: (0..=8).map(|n| f64::from(n) * 6.25).collect(),
         ..fixture()
     };
     let mut terminal = Terminal::new(TestBackend::new(24, 4)).unwrap();
@@ -461,7 +471,7 @@ fn history_uses_all_eight_subcell_levels() {
         .enumerate()
     {
         assert_eq!(buffer[(15 + index as u16, 2)].symbol(), symbol);
-        assert_eq!(buffer[(15 + index as u16, 1)].symbol(), " ");
+        assert_eq!(buffer[(15 + index as u16, 1)].symbol(), "─");
     }
 }
 
@@ -476,7 +486,11 @@ fn invalid_history_samples_are_gaps_not_shifted_timestamps() {
     assert!(text_of(&buffer).contains("最近 6 次采样"));
     for y in 15..18 {
         for x in 40..44 {
-            assert_eq!(buffer[(x, y)].symbol(), " ");
+            assert_eq!(
+                buffer[(x, y)].symbol(),
+                if y == 16 { "─" } else { " " },
+                "{x},{y}"
+            );
         }
         for x in 44..46 {
             assert_eq!(buffer[(x, y)].symbol(), "█");
@@ -499,21 +513,22 @@ fn zero_history_is_empty_and_a_short_spike_is_not_averaged_away() {
     };
     let buffer = render(&stats, 48, 20);
     assert!(text_of(&buffer).contains("峰值 9.0%"));
-    assert!(text_of(&buffer).contains("0–10%"));
-    assert_eq!(buffer[(44, 15)].symbol(), "▆");
+    assert!(text_of(&buffer).contains("0–100%"));
+    assert_eq!(buffer[(44, 17)].symbol(), "▂");
     for y in 15..18 {
-        assert_eq!(buffer[(43, y)].symbol(), " ");
-        assert_eq!(buffer[(45, y)].symbol(), " ");
+        let empty = if y == 16 { "─" } else { " " };
+        assert_eq!(buffer[(43, y)].symbol(), empty);
+        assert_eq!(buffer[(45, y)].symbol(), empty);
     }
     let stats = SystemStats {
         cpu_history: std::iter::repeat_n(0., 44).collect(),
         ..fixture()
     };
     let buffer = render(&stats, 48, 20);
-    for y in 15..18 {
-        for x in 2..46 {
-            assert_eq!(buffer[(x, y)].symbol(), " ");
-        }
+    for x in 2..46 {
+        assert_eq!(buffer[(x, 15)].symbol(), " ");
+        assert_eq!(buffer[(x, 16)].symbol(), "─");
+        assert_eq!(buffer[(x, 17)].symbol(), " ");
     }
 }
 

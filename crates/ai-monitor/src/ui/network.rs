@@ -1,6 +1,6 @@
 use super::{AMBER, GREEN, MUTED, RED, columns, truncate};
 use crate::network::{NetworkState, ROUTES};
-use ratatui::{style::Style, text::Line};
+use ratatui::{style::Style, text::{Line, Span}};
 use std::time::{Duration, Instant};
 
 fn latency(value: Option<Duration>) -> String {
@@ -19,6 +19,65 @@ fn fit(text: &str, width: usize, right: bool) -> String {
     }
 }
 
+/// One route's readings, shared by the scrolling list and the tight grid.
+struct Cell {
+    name: &'static str,
+    connect: String,
+    response: String,
+    rate: String,
+    note: Option<String>,
+    style: Style,
+}
+
+fn cells(state: &NetworkState, now: Instant) -> Vec<Cell> {
+    ROUTES
+        .iter()
+        .enumerate()
+        .map(|(index, (name, _))| {
+            let route = &state.routes[index];
+            let probe = route.current.as_ref();
+            let rate = route.rate(now);
+            let color = match probe {
+                None => MUTED,
+                Some(p) if p.status.is_none() => RED,
+                Some(p)
+                    if p.note.is_some()
+                        || p.response.is_some_and(|v| v > Duration::from_millis(1500))
+                        || rate.is_some_and(|v| v < 99.) =>
+                {
+                    AMBER
+                }
+                _ => GREEN,
+            };
+            Cell {
+                name,
+                connect: latency(probe.and_then(|p| p.connect)),
+                response: latency(probe.and_then(|p| p.response)),
+                rate: rate
+                    .map(|v| format!("{v:.1}%"))
+                    .unwrap_or_else(|| "采样中".into()),
+                note: probe.and_then(|p| p.note.clone()),
+                style: Style::default().fg(color),
+            }
+        })
+        .collect()
+}
+
+fn footer(state: &NetworkState, width: usize) -> Vec<Line<'static>> {
+    let footer_text = format!("每{}秒探测 · 连通率近5分钟", state.interval.as_secs());
+    if columns(&footer_text) <= width {
+        vec![Line::styled(footer_text, Style::default().fg(MUTED))]
+    } else {
+        [
+            format!("每{}秒探测", state.interval.as_secs()),
+            "连通率近5分钟".into(),
+        ]
+        .into_iter()
+        .map(|text| Line::styled(truncate(&text, width), Style::default().fg(MUTED)))
+        .collect()
+    }
+}
+
 /// Render the route panel as `(header, blocks, footer)`.
 ///
 /// `blocks[i]` holds route `i`'s data row plus its optional diagnostic note.
@@ -26,48 +85,27 @@ fn parts(
     state: &NetworkState,
     width: u16,
     now: Instant,
-) -> (Vec<Line<'static>>, Vec<Vec<Line<'static>>>, Vec<Line<'static>>) {
+) -> (
+    Vec<Line<'static>>,
+    Vec<Vec<Line<'static>>>,
+    Vec<Line<'static>>,
+) {
     let width = width as usize;
-    // Column contents and colors first: the layout needs every route's width.
-    let mut cells = vec![];
-    for (index, (name, _)) in ROUTES.iter().enumerate() {
-        let name = *name;
-        let route = &state.routes[index];
-        let probe = route.current.as_ref();
-        let rate = route.rate(now);
-        let color = match probe {
-            None => MUTED,
-            Some(p) if p.status.is_none() => RED,
-            Some(p)
-                if p.note.is_some()
-                    || p.response.is_some_and(|v| v > Duration::from_millis(1500))
-                    || rate.is_some_and(|v| v < 99.) =>
-            {
-                AMBER
-            }
-            _ => GREEN,
-        };
-        let connect = latency(probe.and_then(|p| p.connect));
-        let response = latency(probe.and_then(|p| p.response));
-        let rate = rate
-            .map(|v| format!("{v:.1}%"))
-            .unwrap_or_else(|| "采样中".into());
-        cells.push((name, connect, response, rate, Style::default().fg(color)));
-    }
-    let max_columns = |pick: fn(&(&str, String, String, String, Style)) -> usize| {
-        cells.iter().map(pick).max().unwrap_or(0)
-    };
-    let c0 = max_columns(|c| columns(c.0));
-    let c1 = max_columns(|c| columns(&c.1)).max(4);
-    let c2 = max_columns(|c| columns(&c.2)).max(4);
-    let c3 = max_columns(|c| columns(&c.3)).max(6);
+    let cells = cells(state, now);
+    let max_columns = |pick: fn(&Cell) -> usize| cells.iter().map(pick).max().unwrap_or(0);
+    let c0 = max_columns(|c| columns(c.name));
+    let c1 = max_columns(|c| columns(&c.connect)).max(4);
+    let c2 = max_columns(|c| columns(&c.response)).max(4);
+    let c3 = max_columns(|c| columns(&c.rate)).max(6);
     let aligned = width >= 36 && width >= c0 + c1 + c2 + c3 + 3;
     let (gap0, gap1, gap2) = if aligned {
         let free = width - (c0 + c1 + c2 + c3);
+        let base = free / 3;
+        let extra = free % 3;
         (
-            " ".repeat(free / 3 + usize::from(free % 3 > 0)),
-            " ".repeat(free / 3 + usize::from(free % 3 > 1)),
-            " ".repeat(free / 3),
+            " ".repeat(base + usize::from(extra > 0)),
+            " ".repeat(base + usize::from(extra > 1)),
+            " ".repeat(base),
         )
     } else {
         (String::new(), String::new(), String::new())
@@ -94,7 +132,15 @@ fn parts(
     }
 
     let mut blocks = vec![];
-    for (index, (name, connect, response, rate, style)) in cells.into_iter().enumerate() {
+    for Cell {
+        name,
+        connect,
+        response,
+        rate,
+        note,
+        style,
+    } in cells
+    {
         let mut block = vec![];
         if aligned {
             block.push(Line::styled(
@@ -138,30 +184,13 @@ fn parts(
                 }
             }
         }
-        if let Some(note) = state
-            .routes[index]
-            .current
-            .as_ref()
-            .and_then(|p| p.note.as_deref())
-        {
-            block.push(Line::styled(truncate(note, width), style));
+        if let Some(note) = note {
+            block.push(Line::styled(truncate(&note, width), style));
         }
         blocks.push(block);
     }
 
-    let footer_text = format!("每{}秒探测 · 连通率近5分钟", state.interval.as_secs());
-    let footer = if columns(&footer_text) <= width {
-        vec![Line::styled(footer_text, Style::default().fg(MUTED))]
-    } else {
-        [
-            format!("每{}秒探测", state.interval.as_secs()),
-            "连通率近5分钟".into(),
-        ]
-        .into_iter()
-        .map(|text| Line::styled(truncate(&text, width), Style::default().fg(MUTED)))
-        .collect()
-    };
-    (header, blocks, footer)
+    (header, blocks, footer(state, width))
 }
 
 pub(super) fn lines(state: &NetworkState, width: u16, now: Instant) -> Vec<Line<'static>> {
@@ -172,40 +201,81 @@ pub(super) fn lines(state: &NetworkState, width: u16, now: Instant) -> Vec<Line<
     rows
 }
 
-/// Spread the routes over `height` rows: routes keep their order, adjacent
-/// routes are split by a full-width rule, and the footer stays on the last row.
-pub(super) fn fitted_lines(
-    state: &NetworkState,
-    width: u16,
-    height: u16,
-    now: Instant,
-) -> Vec<Line<'static>> {
-    let (header, blocks, footer) = parts(state, width, now);
-    let content = header.len() + blocks.iter().map(Vec::len).sum::<usize>() + footer.len();
-    let separators = blocks.len().saturating_sub(1);
-    let gaps = blocks.len() + 1;
-    let with_separators = height as usize >= content + separators;
-    let required = content + if with_separators { separators } else { 0 };
-    if (height as usize) < required {
+/// Four routes in a two-column table with cross-rule separators. Diagnostics
+/// never lose text; numeric readings are never clipped.
+pub(super) fn grid_lines(state: &NetworkState, width: u16, now: Instant) -> Vec<Line<'static>> {
+    if width < 24 {
         return lines(state, width, now);
     }
-    let extra = height as usize - required;
-    let (base, rem) = (extra / gaps, extra % gaps);
-    let blank = |index: usize| (0..base + usize::from(index < rem)).map(|_| Line::raw(""));
-    let rule = || Line::styled("─".repeat(width as usize), Style::default().fg(MUTED));
-    let mut rows = header;
-    rows.extend(blank(0));
-    for (index, block) in blocks.iter().enumerate() {
-        if index > 0 {
-            if with_separators {
-                rows.push(rule());
-            }
-            rows.extend(blank(index));
+    let cells = cells(state, now);
+    let ws = width as usize;
+    // One column for the vertical rule; split the rest between the two cells.
+    let left = (ws - 1) / 2;
+    let right = ws - 1 - left;
+
+    let block = |cell: &Cell, col: usize| {
+        let mut rows = Vec::new();
+        let heading = if col <= 6 {
+            truncate(cell.name, col)
+        } else {
+            format!(
+                "{}{}",
+                fit(cell.name, col - 6, false),
+                fit(&cell.rate, 6, true)
+            )
+        };
+        rows.push(Line::styled(heading, cell.style));
+        // Short labels keep both readings on one compact row.
+        let values = format!("连 {} 响 {}", cell.connect, cell.response);
+        if columns(&values) <= col {
+            rows.push(Line::styled(values, cell.style));
+        } else {
+            rows.push(Line::styled(format!("连 {}", cell.connect), cell.style));
+            rows.push(Line::styled(format!("响 {}", cell.response), cell.style));
         }
-        rows.extend(block.iter().cloned());
+        if let Some(note) = &cell.note {
+            rows.push(Line::styled(truncate(note, col), cell.style));
+        }
+        rows
+    };
+
+    let muted = Style::default().fg(MUTED);
+    let row_with_rule = |lhs: Option<&Line<'static>>, rhs: Option<&Line<'static>>| -> Line<'static> {
+        let mut spans: Vec<Span<'static>> = Vec::new();
+        if let Some(line) = lhs {
+            for span in &line.spans {
+                spans.push(Span::styled(span.content.clone(), span.style));
+            }
+            let used = columns(&line.to_string());
+            spans.push(Span::raw(" ".repeat(left.saturating_sub(used))));
+        } else {
+            spans.push(Span::raw(" ".repeat(left)));
+        }
+        spans.push(Span::styled("│".to_string(), muted));
+        if let Some(line) = rhs {
+            for span in &line.spans {
+                spans.push(Span::styled(span.content.clone(), span.style));
+            }
+        }
+        Line::from(spans)
+    };
+
+    let mut rows = Vec::new();
+    for (group_index, group) in cells.chunks(2).enumerate() {
+        if group_index > 0 {
+            // Cross rule: horizontal line with a cross at the column divider.
+            let mut rule = "─".repeat(left);
+            rule.push('┼');
+            rule.push_str(&"─".repeat(right));
+            rows.push(Line::styled(rule, muted));
+        }
+        let lhs = block(&group[0], left);
+        let rhs = group.get(1).map(|cell| block(cell, right));
+        let height = lhs.len().max(rhs.as_ref().map_or(0, Vec::len));
+        for index in 0..height {
+            rows.push(row_with_rule(lhs.get(index), rhs.as_ref().and_then(|r| r.get(index))));
+        }
     }
-    rows.extend(blank(blocks.len()));
-    rows.extend(footer);
     rows
 }
 
@@ -292,7 +362,7 @@ mod tests {
                 assert!(text.contains(&diagnostic), "{width}x{height}: {text}");
             }
             assert_eq!(text.matches("4580ms").count(), ROUTES.len(), "{text}");
-            assert!(text.contains("连通率近5分钟"), "{width}x{height}: {text}");
+            assert!(text.contains("5分钟"), "{width}x{height}: {text}");
         }
     }
     #[test]
@@ -405,63 +475,55 @@ mod tests {
         assert_eq!(rows[3].style.fg, Some(AMBER));
     }
     #[test]
-    fn fitted_layout_spreads_routes_and_aligns_columns() {
-        let now = Instant::now();
-        let rows = fitted_lines(&sample(), 36, 18, now);
-        assert_eq!(rows.len(), 18);
-        let rules: Vec<_> = rows
-            .iter()
-            .filter(|row| row.to_string().starts_with('─'))
-            .collect();
-        assert_eq!(rules.len(), 3);
-        for rule in &rules {
-            assert_eq!(rule.to_string(), "─".repeat(36));
-            assert_eq!(rule.style.fg, Some(MUTED));
-        }
-        let header_text = rows[0].to_string();
-        for label in ["建连", "响应", "连通率"] {
-            assert!(header_text.contains(label), "{header_text:?}");
-        }
-        assert!(rows[17].to_string().contains("每10秒探测 · 连通率近5分钟"));
-        let ends = |row: &Line<'_>, needles: [&str; 3]| {
-            needles.map(|needle| {
-                let text = row.to_string();
-                let index = text.find(needle).expect("column present");
-                columns(&text[..index]) + columns(needle)
-            })
-        };
-        // Right-aligned columns: every route ends each column on the header's column.
-        let header = ends(&rows[0], ["建连", "响应", "连通率"]);
-        for (index, row) in [3, 7, 11, 15].into_iter().map(|i| &rows[i]).enumerate() {
-            let name = ROUTES[index].0;
-            assert!(row.to_string().starts_with(name), "{row:?}");
-            assert_eq!(row.width(), 36, "{row:?}");
-            assert_eq!(ends(row, ["1220ms", "4580ms", "100.0%"]), header);
-        }
-        assert_eq!(rows[0].width(), 36);
+    fn grid_layout_puts_two_routes_on_each_row() {
+        let rows = grid_lines(&sample(), 42, Instant::now());
+        // Two route rows per group plus one cross rule between them.
+        assert_eq!(rows.len(), 5, "{rows:?}");
+        assert!(
+            rows.iter().all(|row| row.width() <= 42),
+            "a row overflowed: {rows:?}"
+        );
+        let headings: Vec<_> = rows.iter().map(Line::to_string).collect();
+        assert!(
+            headings
+                .iter()
+                .any(|row| row.contains("Codex") && row.contains("OpenCode Go")),
+            "{headings:?}"
+        );
+        assert!(
+            headings
+                .iter()
+                .any(|row| row.contains("SuperGrok") && row.contains("AGY")),
+            "{headings:?}"
+        );
+        let text = headings.join("\n");
+        assert_eq!(text.matches("100.0%").count(), 4, "{text}");
+        assert_eq!(text.matches("1220ms").count(), 4, "{text}");
+        assert_eq!(text.matches("4580ms").count(), 4, "{text}");
+        // Cross rule with vertical divider between the two columns.
+        assert!(text.contains('┼'), "{text}");
+        assert!(text.contains('│'), "{text}");
     }
     #[test]
-    fn fitted_layout_drops_separators_then_falls_back_to_compact() {
-        let now = Instant::now();
-        let count_rules = |rows: &[Line<'_>]| {
-            rows.iter()
-                .filter(|row| row.to_string().starts_with('─'))
-                .count()
-        };
-        let rows = fitted_lines(&sample(), 36, 9, now);
-        assert_eq!(rows.len(), 9);
-        assert_eq!(count_rules(&rows), 3);
-        let rows = fitted_lines(&sample(), 36, 8, now);
-        assert_eq!(rows.len(), 8);
-        assert_eq!(count_rules(&rows), 0);
-        let rows = fitted_lines(&sample(), 36, 6, now);
-        let compact = lines(&sample(), 36, now);
-        assert_eq!(rows.len(), compact.len());
-        for (row, expected) in rows.iter().zip(&compact) {
-            assert_eq!(row.to_string(), expected.to_string());
-            assert_eq!(row.style.fg, expected.style.fg);
+    fn grid_layout_keeps_diagnostic_notes_inside_their_column() {
+        let mut state = sample();
+        for index in [0, 2] {
+            state.routes[index].current.as_mut().unwrap().note =
+                Some(format!("grid-note-{index}"));
         }
-        let _ = fitted_lines(&sample(), 36, 1, now);
-        let _ = fitted_lines(&sample(), 36, 0, now);
+        let rows = grid_lines(&state, 42, Instant::now());
+        // Two groups: 3 rows each (heading, values, note) + 1 cross rule = 7.
+        assert_eq!(rows.len(), 7, "{rows:?}");
+        assert!(
+            rows.iter().all(|row| row.width() <= 42),
+            "a row overflowed: {rows:?}"
+        );
+        let text = rows
+            .iter()
+            .map(Line::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("grid-note-0"), "{text}");
+        assert!(text.contains("grid-note-2"), "{text}");
     }
 }

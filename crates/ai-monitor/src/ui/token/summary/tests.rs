@@ -40,50 +40,71 @@ fn positions(row: &str, needle: &str) -> Vec<usize> {
 }
 
 #[test]
-fn a_wide_pane_keeps_all_five_periods_and_their_money_on_one_line() {
+fn a_wide_pane_puts_money_below_the_periods_in_the_same_columns() {
     let rows = lines(&usage(), 120);
     let rendered = text(&rows);
-    assert_eq!(rows.len(), 1, "{rendered}");
-    assert!(!rendered.contains('╭'), "{rendered}");
+    assert_eq!(rows.len(), 2, "{rendered}");
+    let periods = rows[0].to_string();
+    let money = rows[1].to_string();
     for label in ["当日", "本周", "本月", "累计4天", "平均"] {
-        assert_eq!(rendered.matches(label).count(), 1, "{rendered}");
+        assert_eq!(periods.matches(label).count(), 1, "{rendered}");
+        assert!(!money.contains(label), "{money}");
     }
-    assert!(
-        rendered.contains("$146") && rendered.contains("$548.8"),
-        "{rendered}"
-    );
+    assert!(!periods.contains('╭'), "{periods}");
+    assert!(money.trim_start().starts_with("$146.3"), "{money}");
+    assert_eq!(positions(&periods, "1.0B")[0], positions(&money, "$146.3")[0]);
+    assert_eq!(positions(&periods, "4.2B")[0], positions(&money, "$548.8")[0]);
+    assert_eq!(money.matches("$548.8").count(), 3, "{money}");
     assert!(!rendered.contains("历史累计"), "{rendered}");
 }
 
 #[test]
-fn a_pane_too_narrow_for_money_drops_only_the_money() {
+fn a_narrow_pane_still_prints_money_under_each_period() {
     let rows = lines(&usage(), 80);
     let rendered = text(&rows);
-    assert_eq!(rows.len(), 1, "{rendered}");
-    assert!(!rendered.contains('$'), "{rendered}");
+    assert_eq!(rows.len(), 2, "{rendered}");
+    let periods = rows[0].to_string();
+    let money = rows[1].to_string();
     for label in ["当日", "本周", "本月", "累计4天", "平均"] {
-        assert_eq!(rendered.matches(label).count(), 1, "{rendered}");
+        assert_eq!(periods.matches(label).count(), 1, "{periods}");
+        assert!(!money.contains(label), "{money}");
     }
-    assert!(
-        rendered.contains("1.0B") && rendered.contains("4.2B"),
-        "{rendered}"
-    );
+    assert!(periods.contains("1.0B") && periods.contains("4.2B"), "{periods}");
+    assert!(money.contains("$146.3") && money.contains("$548.8"), "{money}");
 }
 
 #[test]
-fn money_survives_when_only_single_space_separators_fit() {
-    for width in 85..=88 {
+fn money_survives_down_to_a_single_space_separator() {
+    // Above 60 columns the labels, tokens and money fit in one pair of rows.
+    for width in 60..=88 {
         let rows = lines(&usage(), width);
         let rendered = text(&rows);
-        assert_eq!(rows.len(), 1, "{width}: {rendered}");
+        assert_eq!(rows.len(), 2, "{width}: {rendered}");
         assert_eq!(rows[0].width(), width, "{width}: {rendered}");
+        assert_eq!(rows[1].width(), width, "{width}: {rendered}");
+        let money = rows[1].to_string();
+        assert_eq!(money.matches('$').count(), 5, "{width}: {money}");
+        assert!(money.contains("$146.3"), "{width}: {money}");
+        assert_eq!(money.matches("$548.8").count(), 3, "{width}: {money}");
+        assert!(money.contains("$137"), "{width}: {money}");
+    }
+    // Narrower panes wrap whole groups; every group still has both rows.
+    for width in 50..60 {
+        let rows = lines(&usage(), width);
+        let rendered = text(&rows);
+        assert_eq!(rows.len() % 2, 0, "{width}: {rendered}");
+        assert!(
+            rows.iter().all(|row| row.width() <= width),
+            "{width}: {rendered}"
+        );
         assert_eq!(rendered.matches('$').count(), 5, "{width}: {rendered}");
-        assert!(rendered.contains("$146.3"), "{width}: {rendered}");
         assert_eq!(rendered.matches("$548.8").count(), 3, "{width}: {rendered}");
         assert!(rendered.contains("$137"), "{width}: {rendered}");
     }
-    let rendered = text(&lines(&usage(), 84));
-    assert!(!rendered.contains('$'), "{rendered}");
+    let rendered = text(&lines(&usage(), 120));
+    assert!(rendered.contains("$146.3"), "{rendered}");
+    assert_eq!(rendered.matches("$548.8").count(), 3, "{rendered}");
+    assert!(rendered.contains("$137"), "{rendered}");
 }
 
 #[test]
@@ -121,15 +142,16 @@ fn every_supported_width_stays_inside_the_terminal() {
 fn label_token_and_money_styles_remain_intact() {
     let width = 120u16;
     let rows = lines(&usage(), width as usize);
-    let rendered = rows[0].to_string();
-    let mut terminal = Terminal::new(TestBackend::new(width, 1)).unwrap();
+    let periods = rows[0].to_string();
+    let money = rows[1].to_string();
+    let mut terminal = Terminal::new(TestBackend::new(width, rows.len() as u16)).unwrap();
     terminal
         .draw(|frame| frame.render_widget(Paragraph::new(rows.clone()), frame.area()))
         .unwrap();
     let buffer = terminal.backend().buffer();
     let label = &buffer[(0, 0)];
-    let token = &buffer[(positions(&rendered, "1.0B")[0] as u16, 0)];
-    let cost = &buffer[(positions(&rendered, "$146")[0] as u16, 0)];
+    let token = &buffer[(positions(&periods, "1.0B")[0] as u16, 0)];
+    let cost = &buffer[(positions(&money, "$146.3")[0] as u16, 1)];
     assert_eq!(label.fg, MUTED);
     assert_eq!(token.fg, INK);
     assert_eq!(cost.fg, CYAN);

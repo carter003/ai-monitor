@@ -161,7 +161,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let web_server = herdr_usage::web::server::Server::start(
         config.usage_db.clone(),
         config.web_port,
-        herdr_usage::plans::PlanOptions::default(),
+        herdr_usage::plans::PlanOptions,
         config.cloudflare.clone(),
     )
     .map_err(|error| {

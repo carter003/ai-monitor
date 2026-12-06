@@ -8,10 +8,10 @@
 //! A missing file is not an error to panic on: `SQLITE_OPEN_READ_ONLY` returns
 //! `Err` and the caller degrades to the "not connected" state.
 
-use crate::model::{ModelUsage, UsageStats, UsageTotal};
-use chrono::{Datelike, Duration as ChronoDuration, Local, NaiveDate, TimeZone};
+use crate::model::{HourUsage, ModelUsage, UsageStats, UsageTotal};
+use chrono::{Datelike, Duration as ChronoDuration, Local, NaiveDate, TimeZone, Timelike};
 use rusqlite::{Connection, OpenFlags};
-use std::path::Path;
+use std::{collections::HashMap, path::Path};
 
 /// Everything the token page needs, read in one pass.
 pub struct Reader {
@@ -40,6 +40,7 @@ impl Reader {
         let all_total = self.total(None)?;
         Ok(UsageStats {
             models: self.models(rolling_24h)?,
+            hourly_24h: self.hourly_24h(&now)?,
             month_models: self.models_with_limit(month_start, 10)?,
             day_total: self.total(Some(day_start))?,
             week_total: self.total(Some(week_start))?,
@@ -49,6 +50,56 @@ impl Reader {
             running_days: self.running_days(now, usage_start)?,
             error: None,
         })
+    }
+
+    /// Rolling 24 local hours: closed hours come from the collector's hourly
+    /// rollup, the in-progress hour from the raw events.
+    fn hourly_24h(&self, now: &chrono::DateTime<Local>) -> rusqlite::Result<Vec<HourUsage>> {
+        let current = now
+            .with_minute(0)
+            .and_then(|at| at.with_second(0))
+            .and_then(|at| at.with_nanosecond(0))
+            .unwrap_or(*now);
+        let slots: Vec<_> = (0..24i64)
+            .map(|back| current - ChronoDuration::hours(23 - back))
+            .collect();
+        let key = |at: &chrono::DateTime<Local>| {
+            format!("{}{:02}", at.format("%Y-%m-%d"), at.hour())
+        };
+        let mut archived: HashMap<(String, u8), u64> = HashMap::new();
+        {
+            let mut statement = self.connection.prepare(
+                "SELECT day, hour, tokens FROM usage_hourly
+                 WHERE model = '' AND (day || printf('%02d', hour)) BETWEEN ?1 AND ?2",
+            )?;
+            let rows = statement.query_map([key(&slots[0]), key(&slots[23])], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, u8>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
+            })?;
+            for row in rows {
+                let (day, hour, tokens) = row?;
+                archived.insert((day, hour), tokens.max(0) as u64);
+            }
+        }
+        let current_tokens = self.total(Some(current.timestamp_millis()))?.tokens;
+        Ok(slots
+            .iter()
+            .enumerate()
+            .map(|(index, at)| HourUsage {
+                hour: at.hour() as u8,
+                tokens: if index == 23 {
+                    current_tokens
+                } else {
+                    archived
+                        .get(&(at.format("%Y-%m-%d").to_string(), at.hour() as u8))
+                        .copied()
+                        .unwrap_or(0)
+                },
+            })
+            .collect())
     }
 
     /// Interval totals: tokens and money since `since_ms`, or over the whole
@@ -218,7 +269,13 @@ mod tests {
                      PRIMARY KEY(source, event_id)) WITHOUT ROWID;
                  CREATE TABLE model_alias(
                      raw_model TEXT PRIMARY KEY, model_id TEXT, ignore INTEGER NOT NULL DEFAULT 0,
-                     resolved_by TEXT NOT NULL, remark TEXT);",
+                     resolved_by TEXT NOT NULL, remark TEXT);
+                 CREATE TABLE usage_hourly(
+                     day TEXT NOT NULL, hour INTEGER NOT NULL, model TEXT NOT NULL DEFAULT '',
+                     input_total INTEGER NOT NULL, output_total INTEGER NOT NULL,
+                     tokens INTEGER NOT NULL, cache_read INTEGER NOT NULL,
+                     cost_usd REAL, events INTEGER NOT NULL,
+                     PRIMARY KEY(day, hour, model));",
             )
             .expect("schema");
         connection
@@ -302,6 +359,49 @@ mod tests {
         let total = reader(seeded()).total(None).expect("total");
         assert_eq!(total.tokens, 0);
         assert_eq!(total.cost, 0.0);
+    }
+
+    #[test]
+    fn rolling_24h_hours_fill_gaps_and_use_live_events_for_the_current_hour() {
+        let connection = seeded();
+        let now = Local
+            .with_ymd_and_hms(2026, 12, 6, 14, 37, 0)
+            .single()
+            .expect("now");
+        let current = now
+            .with_minute(0)
+            .and_then(|at| at.with_second(0))
+            .and_then(|at| at.with_nanosecond(0))
+            .expect("hour start");
+        let two_hours_ago = current - ChronoDuration::hours(2);
+        connection
+            .execute(
+                "INSERT INTO usage_hourly(day, hour, model, input_total, output_total, tokens, cache_read, cost_usd, events)
+                 VALUES (?1, ?2, '', 0, 0, 1234, 0, 0.0, 1)",
+                rusqlite::params![
+                    two_hours_ago.format("%Y-%m-%d").to_string(),
+                    i64::from(two_hours_ago.hour())
+                ],
+            )
+            .expect("archived hour");
+        insert(
+            &connection,
+            "omp",
+            "now",
+            "m",
+            60,
+            0,
+            40,
+            Some(1.0),
+            now.timestamp_millis(),
+        );
+
+        let hours = reader(connection).hourly_24h(&now).expect("hours");
+        assert_eq!(hours.len(), 24);
+        assert_eq!(hours[23].hour, 14);
+        assert_eq!(hours[23].tokens, 100);
+        assert_eq!(hours[21].tokens, 1234);
+        assert_eq!(hours[22].tokens, 0);
     }
 
     #[test]

@@ -1,6 +1,6 @@
 use crate::{
     model::{SourceState, UsageStats},
-    remote::RemoteView,
+    remote::{RemoteStatus, RemoteView},
     system::SystemStats,
 };
 use ratatui::{
@@ -19,6 +19,7 @@ mod resources;
 #[cfg(test)]
 mod tests;
 mod token;
+mod usage_chart;
 
 const CYAN: Color = Color::Rgb(11, 93, 107);
 const MUTED: Color = Color::Rgb(74, 84, 95);
@@ -110,7 +111,7 @@ pub fn draw(
     .split(body);
     let right = columns[1];
 
-    let (local_area, remote_area) = left_rects(columns[0], system.cores.len());
+    let (local_area, remote_area) = left_rects(columns[0], system, remote);
     resources::draw_system(frame, local_area, system);
     if let Some(remote_area) = remote_area {
         resources::draw_remote(frame, remote_area, remote);
@@ -133,18 +134,22 @@ pub fn draw(
     );
 
     let network_now = std::time::Instant::now();
-    let (network_area, quota_area) = bottom.map_or((None, None), |area| {
-        bottom_rects(area, network, network_now)
+    let (trend_area, network_area, quota_area) = bottom.map_or((None, None, None), |area| {
+        let rects = bottom_rects(area, usage, network, network_now);
+        (rects.trend, rects.network, rects.quota)
     });
-    if let Some(area) = network_area {
-        let inner = panel(frame, area, " AI 线路 ");
+    if let Some(area) = trend_area {
+        let inner = panel(frame, area, " Token 趋势 · 最近24小时 ");
         frame.render_widget(
-            Paragraph::new(network::fitted_lines(
-                network,
-                inner.width,
-                inner.height,
-                network_now,
-            )),
+            Paragraph::new(usage_chart::lines(usage, inner.width, inner.height as usize)),
+            inner,
+        );
+    }
+    if let Some(area) = network_area {
+        let title = format!(" AI 线路 · {}秒/次 连通5分钟 ", network.interval.as_secs());
+        let inner = panel(frame, area, &title);
+        frame.render_widget(
+            Paragraph::new(network::grid_lines(network, inner.width, network_now)),
             inner,
         );
     }
@@ -152,6 +157,16 @@ pub fn draw(
         Some(area) => {
             let inner = quota::panel(frame, area, states, now);
             let mut rows = vec![];
+            if trend_area.is_none() {
+                // Without a dedicated panel the hourly trend joins the quota
+                // list's scroll instead of being hidden.
+                rows.push(Line::styled(
+                    "Token 趋势 · 最近24小时",
+                    Style::default().fg(CYAN),
+                ));
+                rows.extend(usage_chart::lines(usage, inner.width, usize::MAX));
+                rows.push(Line::raw(""));
+            }
             if network.enabled && network_area.is_none() {
                 // A short pane shares the quota list's scroll instead of
                 // clipping routes or hiding them when a fixed panel cannot fit.
@@ -234,18 +249,61 @@ pub fn draw(
 }
 
 /// The left column holds both system panels: this host first, the remote host
-/// below it when the pane can still show the remote panel's metric rows.
-fn left_rects(area: Rect, core_count: usize) -> (Rect, Option<Rect>) {
-    let local = resources::height(area.height, area.width, core_count);
-    let room = area.height.saturating_sub(local);
-    if room >= MIN_REMOTE_HEIGHT {
-        (
+/// below it. Both trend graphs get the same number of plot rows, so the two
+/// hosts read on one scale.
+fn left_rects(area: Rect, system: &SystemStats, remote: &RemoteView) -> (Rect, Option<Rect>) {
+    let local_chrome = resources::chrome_rows(
+        area.width,
+        system.cores.len(),
+        false,
+        system.error.is_some(),
+    );
+    let remote_capable = remote.configured && remote.has_data();
+    let remote_notice =
+        matches!(remote.status, RemoteStatus::Failed(_)) || remote.stats.error.is_some();
+    let remote_chrome =
+        resources::chrome_rows(area.width, remote.stats.cores.len(), true, remote_notice);
+    let both = local_chrome
+        .saturating_add(remote_chrome)
+        .saturating_add(2 * resources::MIN_PLOT_ROWS);
+    if remote_capable && area.height >= both {
+        let plot = ((area.height - local_chrome - remote_chrome) / 2).min(resources::MAX_PLOT_ROWS);
+        let local = local_chrome + plot;
+        return (
             Rect::new(area.x, area.y, area.width, local),
-            Some(Rect::new(area.x, area.y + local, area.width, room)),
-        )
-    } else {
-        (area, None)
+            Some(Rect::new(
+                area.x,
+                area.y + local,
+                area.width,
+                remote_chrome + plot,
+            )),
+        );
     }
+    if remote_capable && area.height >= MIN_LOCAL_HEIGHT + MIN_REMOTE_HEIGHT {
+        let local = area.height - MIN_REMOTE_HEIGHT;
+        return (
+            Rect::new(area.x, area.y, area.width, local),
+            Some(Rect::new(
+                area.x,
+                area.y + local,
+                area.width,
+                MIN_REMOTE_HEIGHT,
+            )),
+        );
+    }
+    if !remote_capable && area.height >= MIN_LOCAL_HEIGHT + MIN_REMOTE_NOTICE_HEIGHT {
+        let local = area.height - MIN_REMOTE_NOTICE_HEIGHT;
+        return (
+            Rect::new(area.x, area.y, area.width, local),
+            Some(Rect::new(
+                area.x,
+                area.y + local,
+                area.width,
+                MIN_REMOTE_NOTICE_HEIGHT,
+            )),
+        );
+    }
+    (area, None)
 }
 
 /// The token panel takes exactly the rows it needs; everything below belongs
@@ -268,78 +326,95 @@ fn right_rects(area: Rect, token_rows: u16) -> (Rect, Option<Rect>) {
     )
 }
 
-/// Split the lower region into `(AI routes, remaining quotas)`.
-///
-/// A fixed route panel must fit every rendered row, including narrow layouts
-/// and probe diagnostics. Otherwise its rows join the scrolling quota list.
+/// The lower region: hourly token trend above a two-column route grid that is
+/// pinned to the bottom, with quotas beside both. Narrow or short regions
+/// fall back to one scrolling list.
+struct BottomRects {
+    trend: Option<Rect>,
+    network: Option<Rect>,
+    quota: Option<Rect>,
+}
+
 fn bottom_rects(
     area: Rect,
+    _usage: &UsageStats,
     network: &crate::network::NetworkState,
     now: std::time::Instant,
-) -> (Option<Rect>, Option<Rect>) {
+) -> BottomRects {
     if !network.enabled {
-        return (None, Some(area));
+        return BottomRects {
+            trend: None,
+            network: None,
+            quota: Some(area),
+        };
     }
-    let network_height = |width: u16| {
-        network::lines(network, width.saturating_sub(2), now)
+    let network_width = area
+        .width
+        .saturating_sub(PANEL_GAP + QUOTA_BAR_WIDTH)
+        .clamp(NETWORK_NARROW, NETWORK_WIDE);
+    if area.width >= NETWORK_NARROW + PANEL_GAP + QUOTA_MIN_WIDTH
+        && area.height >= MIN_TREND_HEIGHT + 5
+    {
+        let grid_width = network_width.saturating_sub(2);
+        let network_rows = network::grid_lines(network, grid_width, now)
             .len()
             .saturating_add(2)
-            .min(u16::MAX as usize) as u16
-    };
-    if area.width >= NETWORK_NARROW + PANEL_GAP + QUOTA_MIN_WIDTH {
-        let network_width = area
-            .width
-            .saturating_sub(PANEL_GAP + QUOTA_BAR_WIDTH)
-            .clamp(NETWORK_NARROW, NETWORK_WIDE);
-        if area.height >= network_height(network_width) {
-            let quota_width = area.width - PANEL_GAP - network_width;
-            return (
-                Some(Rect::new(area.x, area.y, network_width, area.height)),
-                Some(Rect::new(
+            .min(u16::MAX as usize) as u16;
+        // The route grid is pinned to the bottom at its natural height; every
+        // remaining row goes to the trend chart above it.
+        let network_height = network_rows.min(area.height.saturating_sub(MIN_TREND_HEIGHT));
+        let trend_height = area.height - network_height;
+        if trend_height >= MIN_TREND_HEIGHT && network_height >= network_rows {
+            let quota_width = area.width - network_width - PANEL_GAP;
+            return BottomRects {
+                trend: Some(Rect::new(area.x, area.y, network_width, trend_height)),
+                network: Some(Rect::new(
+                    area.x,
+                    area.bottom() - network_height,
+                    network_width,
+                    network_height,
+                )),
+                quota: Some(Rect::new(
                     area.x + network_width + PANEL_GAP,
                     area.y,
                     quota_width,
                     area.height,
                 )),
-            );
+            };
         }
     }
-    let height = network_height(area.width);
-    if area.height >= height.saturating_add(QUOTA_MIN_HEIGHT) {
-        return (
-            Some(Rect::new(area.x, area.y, area.width, height)),
-            Some(Rect::new(
-                area.x,
-                area.y + height,
-                area.width,
-                area.height - height,
-            )),
-        );
+    BottomRects {
+        trend: None,
+        network: None,
+        quota: Some(area),
     }
-    (None, Some(area))
 }
 
 /// Borders plus one summary row.
 const MIN_TOKEN_HEIGHT: u16 = 3;
 /// Minimum lower region for quotas and a scrolling route fallback.
 const MIN_BOTTOM_HEIGHT: u16 = 8;
-/// Inner width 38: one aligned row per route.
-const NETWORK_WIDE: u16 = 40;
-/// Inner width 28: two rows per route.
+/// Borders plus at least one chart row.
+const MIN_TREND_HEIGHT: u16 = 3;
+/// Inner width 42: two compact routes share each row.
+const NETWORK_WIDE: u16 = 44;
+/// Inner width 28: two rows per route in the scrolling fallback.
 const NETWORK_NARROW: u16 = 30;
-/// Outer width 31: the route panel keeps its aligned rows at 120 columns.
-/// `quota::Columns` needs inner 34 for progress bars, so the quota side loses
-/// them while it is this narrow.
-const QUOTA_BAR_WIDTH: u16 = 31;
+/// Outer width 27: quotas give four columns to the split AI side; inner 25
+/// stays below `quota::Columns`' 34-column progress-bar threshold.
+const QUOTA_BAR_WIDTH: u16 = 27;
 /// Inner width 24: label, remaining and time to reset.
 const QUOTA_MIN_WIDTH: u16 = 26;
-const QUOTA_MIN_HEIGHT: u16 = 8;
 const PANEL_GAP: u16 = 1;
 /// Borders plus CPU/MEM/SWP/硬盘/NET/DSK/LOAD.
 const MIN_REMOTE_HEIGHT: u16 = 9;
+/// Borders plus one notice row for a host that is not configured or has not
+/// reported yet.
+const MIN_REMOTE_NOTICE_HEIGHT: u16 = 3;
+const MIN_LOCAL_HEIGHT: u16 = resources::MIN_LOCAL_HEIGHT;
 
 fn sidebar_width(width: u16) -> u16 {
-    (width * 2 / 5).clamp(28, 48).min(width / 2)
+    (width * 2 / 5).clamp(28, 48).min(width / 2).saturating_sub(4)
 }
 fn panel(frame: &mut Frame, area: Rect, title: &str) -> Rect {
     let block = Block::default()

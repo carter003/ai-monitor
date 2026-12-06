@@ -22,7 +22,7 @@ pub(super) fn lines(usage: &UsageStats, width: u16, height: usize) -> Vec<Line<'
     }
     let width = width as usize;
     let summary = summary::lines(usage, width);
-    let max24 = usage.models.len().min(6);
+    let max24 = usage.models.len().min(5);
     let max30 = usage.month_models.len().min(10);
     let section_rows = |n: usize| if n == 0 { 0 } else { 3 + n };
     for n24 in (0..=max24).rev() {
@@ -63,7 +63,12 @@ fn build(
     let mut result = summary.to_vec();
     if n24 > 0 || (usage.models.is_empty() && reserve_empty_section()) {
         result.push(Line::raw(""));
-        result.push(heading(" 模型用量 · 最近24小时"));
+        let title = if n24 == 0 {
+            " 模型用量 · 最近24小时".to_owned()
+        } else {
+            format!(" 模型用量 · 最近24小时 TOP {n24}")
+        };
+        result.push(heading(&title));
         if usage.models.is_empty() {
             result.push(note(" 暂无用量记录"));
         } else {

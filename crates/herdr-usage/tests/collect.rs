@@ -1189,7 +1189,10 @@ fn agy_and_agy2_transcripts_are_collected_priced_and_backfilled() {
     assert_eq!(report.inserted, 3);
     assert_eq!(count(&connection, "agy"), 5);
 
-    let rows: Vec<(String, String, String, i64, i64, i64, Option<f64>)> = {
+    // (account_label, session_id, model, input_total, cache_read, output_total, cost_usd)
+    type EventRow = (String, String, String, i64, i64, i64, Option<f64>);
+
+    let rows: Vec<EventRow> = {
         let mut stmt = connection
             .prepare(
                 "SELECT account_label, session_id, model, input_total, cache_read, output_total, cost_usd

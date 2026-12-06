@@ -19,7 +19,10 @@ mod tests;
 const TRACK: Color = Color::Rgb(205, 214, 221);
 const HISTORY_HEIGHT: usize = 4; // heading, at least two plot rows, footer
 /// Borders plus CPU/MEM/SWP/NET/DSK/LOAD for the local host.
-const MIN_LOCAL_HEIGHT: u16 = 8;
+pub(super) const MIN_LOCAL_HEIGHT: u16 = 8;
+/// Plot rows a trend graph needs at minimum, and the most it may grow to.
+pub(super) const MIN_PLOT_ROWS: u16 = 2; // HISTORY_HEIGHT minus heading and footer
+pub(super) const MAX_PLOT_ROWS: u16 = 16;
 
 fn content_width(width: u16) -> u16 {
     let inner = width.saturating_sub(2);
@@ -30,20 +33,16 @@ fn core_columns(width: u16) -> usize {
     if width >= 28 { 2 } else { 1 }
 }
 
-/// Reserve nine remote rows only after the local metric rows fit. Core rows
-/// count rows in the responsive grid, not individual CPUs.
-pub(super) fn height(body_height: u16, width: u16, core_count: usize) -> u16 {
-    let rows = core_count
+/// Rows a panel needs besides its trend plot: borders, metric rows, an
+/// optional notice row, the per-core heading, the per-core grid, and the
+/// trend heading and footer.
+pub(super) fn chrome_rows(width: u16, core_count: usize, disk_row: bool, notice: bool) -> u16 {
+    let metrics = if disk_row { 7 } else { 6 };
+    let core_rows = core_count
         .max(1)
         .div_ceil(core_columns(content_width(width)));
-    (rows.min(u16::MAX as usize) as u16)
-        .saturating_add(14)
-        .max(body_height / 3)
-        .min(
-            body_height
-                .saturating_sub(9)
-                .max(MIN_LOCAL_HEIGHT.min(body_height)),
-        )
+    (core_rows.min(u16::MAX as usize) as u16)
+        .saturating_add(2 + metrics + u16::from(notice) + 1 + 2)
 }
 
 /// Slices are always contained in the parent, including zero-sized panes.
@@ -331,12 +330,6 @@ fn history(frame: &mut Frame, area: Rect, stats: &SystemStats) {
     let peak = peak_val.map_or_else(|| "峰值 —".into(), |n| format!("峰值 {n:.1}%"));
     section(frame, row(area, 0), "CPU 趋势", &peak);
     let graph = slice(area, 0, 1, area.width, area.height - 2);
-    // Keep zero as the baseline and about 10% headroom. Discrete ranges avoid
-    // rescaling on every tiny change; a 9% peak now fits the 0–10% range.
-    let scale_max = [5, 10, 15, 20, 30, 40, 50, 65, 80, 100]
-        .into_iter()
-        .find(|n| f64::from(*n) >= peak_val.unwrap_or(0.) * 1.1)
-        .unwrap_or(100);
     if peak_val.is_none() {
         text(frame, row(graph, 0), "采样中", MUTED, false);
     } else {
@@ -345,7 +338,7 @@ fn history(frame: &mut Frame, area: Rect, stats: &SystemStats) {
             .iter()
             .map(|n| match n {
                 Some(n) if *n > 0. => {
-                    let level = (*n * resolution as f64 / f64::from(scale_max)).round() as u64;
+                    let level = (*n * resolution as f64 / 100.).round() as u64;
                     level.clamp(1, resolution)
                 }
                 // Invalid samples remain gaps at their original time positions.
@@ -354,24 +347,63 @@ fn history(frame: &mut Frame, area: Rect, stats: &SystemStats) {
             .collect();
         let start_col = graph.width as usize - samples.len();
         const BARS: [char; 9] = [' ', '▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+        let bar_style = Style::default().fg(CYAN);
+        let reference_style = Style::default().fg(TRACK);
         let mut lines = Vec::with_capacity(graph.height as usize);
         for y in 0..graph.height {
-            let base_level = u64::from(graph.height - 1 - y) * 8;
-            let mut line = " ".repeat(start_col);
+            let from_bottom = graph.height - 1 - y;
+            let base_level = u64::from(from_bottom) * 8;
+            let reference = from_bottom == graph.height / 2;
+            // (char, is_bar) per column; leading columns before the first sample
+            // are reference dashes or blanks.
+            let mut cells: Vec<(char, bool)> = Vec::with_capacity(graph.width as usize);
+            cells.extend(std::iter::repeat_n(
+                (if reference { '─' } else { ' ' }, false),
+                start_col,
+            ));
             for level in &levels {
-                line.push(BARS[level.saturating_sub(base_level).min(8) as usize]);
+                let glyph = BARS[level.saturating_sub(base_level).min(8) as usize];
+                cells.push(if glyph == ' ' {
+                    (if reference { '─' } else { ' ' }, false)
+                } else {
+                    (glyph, true)
+                });
             }
-            lines.push(Line::from(line));
+            let mut spans: Vec<Span<'static>> = Vec::new();
+            let mut run = String::new();
+            let mut run_is_bar = false;
+            for (glyph, is_bar) in cells {
+                if !run.is_empty() && is_bar != run_is_bar {
+                    spans.push(Span::styled(
+                        std::mem::take(&mut run),
+                        if run_is_bar {
+                            bar_style
+                        } else {
+                            reference_style
+                        },
+                    ));
+                }
+                run_is_bar = is_bar;
+                run.push(glyph);
+            }
+            if !run.is_empty() {
+                spans.push(Span::styled(
+                    run,
+                    if run_is_bar {
+                        bar_style
+                    } else {
+                        reference_style
+                    },
+                ));
+            }
+            lines.push(Line::from(spans));
         }
-        frame.render_widget(
-            Paragraph::new(lines).style(Style::default().fg(CYAN)),
-            graph,
-        );
+        frame.render_widget(Paragraph::new(lines), graph);
     }
     let footer = row(area, area.height - 1);
     let count = format!("最近 {} 次采样", samples.len());
-    let scale = format!("0–{scale_max}%");
-    let scale_len = columns(&scale) as u16;
+    let scale = "0–100%";
+    let scale_len = columns(scale) as u16;
     let count_width = footer.width.saturating_sub(scale_len + 1);
     text(
         frame,
@@ -389,7 +421,7 @@ fn history(frame: &mut Frame, area: Rect, stats: &SystemStats) {
             scale_len,
             1,
         ),
-        &scale,
+        scale,
         MUTED,
         false,
     );

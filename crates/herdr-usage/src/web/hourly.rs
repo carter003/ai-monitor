@@ -6,6 +6,10 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use serde::Serialize;
 use std::{collections::HashMap, path::Path};
 
+/// 一个 (day, hour) 桶的合计：input、output、tokens、cache_read、cost、events。
+/// 独立命名是为了让 `hourly_map` 的类型在签名处可读，而不是嵌入六元组。
+type HourTotals = (i64, i64, i64, i64, Option<f64>, i64);
+
 #[derive(Debug, Clone, Serialize)]
 pub struct HourPoint {
     pub hour: u8,
@@ -114,8 +118,7 @@ pub fn load(path: &Path, month_param: Option<&str>) -> Result<HourlyReport, Stri
             last_day_of_month
         };
 
-    let mut hourly_map: HashMap<(String, u8), (i64, i64, i64, i64, Option<f64>, i64)> =
-        HashMap::new();
+    let mut hourly_map: HashMap<(String, u8), HourTotals> = HashMap::new();
     {
         let mut stmt = connection
             .prepare(

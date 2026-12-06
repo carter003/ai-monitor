@@ -58,6 +58,19 @@ pub(super) struct PinData<'a> {
     pub at: Option<Value>,
 }
 
+/// 一条 pin/release 记录的两个来源（borrowed JSON 与 serde `Value`）解析出
+/// 相同字段，因此共用同一个入参结构，而不是一个九参数的函数。
+struct PinRecord<'a> {
+    record_id: Option<&'a str>,
+    timestamp: Option<&'a Value>,
+    provider: Option<&'a str>,
+    session: Option<&'a str>,
+    action: Option<&'a str>,
+    credential: Option<&'a Value>,
+    reason: Option<&'a str>,
+    at: Option<&'a Value>,
+}
+
 impl ApiKeyHistory {
     pub fn observe_metadata(&mut self, catalog: &AccountCatalog, entry: &Metadata<'_>) -> bool {
         if entry.kind != "custom" || entry.custom_type.as_deref() != Some(ENTRY) {
@@ -68,14 +81,16 @@ impl ApiKeyHistory {
         };
         self.observe(
             catalog,
-            entry.id.as_deref(),
-            entry.timestamp.as_ref(),
-            data.provider.as_deref(),
-            data.session_id.as_deref(),
-            data.action.as_deref(),
-            data.credential.as_ref(),
-            data.reason.as_deref(),
-            data.at.as_ref(),
+            PinRecord {
+                record_id: entry.id.as_deref(),
+                timestamp: entry.timestamp.as_ref(),
+                provider: data.provider.as_deref(),
+                session: data.session_id.as_deref(),
+                action: data.action.as_deref(),
+                credential: data.credential.as_ref(),
+                reason: data.reason.as_deref(),
+                at: data.at.as_ref(),
+            },
         )
     }
 
@@ -90,29 +105,30 @@ impl ApiKeyHistory {
         };
         self.observe(
             catalog,
-            entry.get("id").and_then(Value::as_str),
-            entry.get("timestamp"),
-            data.get("provider").and_then(Value::as_str),
-            data.get("sessionId").and_then(Value::as_str),
-            data.get("action").and_then(Value::as_str),
-            data.get("credentialId"),
-            data.get("reason").and_then(Value::as_str),
-            data.get("at"),
+            PinRecord {
+                record_id: entry.get("id").and_then(Value::as_str),
+                timestamp: entry.get("timestamp"),
+                provider: data.get("provider").and_then(Value::as_str),
+                session: data.get("sessionId").and_then(Value::as_str),
+                action: data.get("action").and_then(Value::as_str),
+                credential: data.get("credentialId"),
+                reason: data.get("reason").and_then(Value::as_str),
+                at: data.get("at"),
+            },
         )
     }
 
-    fn observe(
-        &mut self,
-        catalog: &AccountCatalog,
-        record_id: Option<&str>,
-        timestamp: Option<&Value>,
-        provider: Option<&str>,
-        session: Option<&str>,
-        action: Option<&str>,
-        credential: Option<&Value>,
-        reason: Option<&str>,
-        at: Option<&Value>,
-    ) -> bool {
+    fn observe(&mut self, catalog: &AccountCatalog, record: PinRecord<'_>) -> bool {
+        let PinRecord {
+            record_id,
+            timestamp,
+            provider,
+            session,
+            action,
+            credential,
+            reason,
+            at,
+        } = record;
         if provider != Some("opencode-go") {
             return false;
         }

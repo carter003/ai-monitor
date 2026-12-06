@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    model::{Card, FetchError, Meter, ModelUsage, Source, UsageTotal},
+    model::{Card, FetchError, HourUsage, Meter, ModelUsage, Source, UsageTotal},
     remote::{RemoteStatus, RemoteView},
 };
 use ratatui::{Terminal, backend::TestBackend, buffer::Buffer};
@@ -85,6 +85,16 @@ fn sample_usage() -> UsageStats {
                 cost: Some(3.5),
             })
             .collect(),
+        hourly_24h: (0..24)
+            .map(|index| HourUsage {
+                hour: index,
+                tokens: if index == 12 {
+                    96_000_000
+                } else {
+                    1_000_000u64 + u64::from(index) * 500_000
+                },
+            })
+            .collect(),
         month_models: (0..10)
             .map(|index| ModelUsage {
                 model: format!("provider/model-{index:02}"),
@@ -113,6 +123,26 @@ fn sample_usage() -> UsageStats {
         },
         ..UsageStats::default()
     }
+}
+
+fn network_fixture() -> crate::network::NetworkState {
+    let mut network = crate::network::NetworkState::new(true, Duration::from_secs(10));
+    for route in 0..crate::network::ROUTES.len() {
+        for _ in 0..3 {
+            network.apply(crate::network::NetworkUpdate {
+                route,
+                at: Instant::now(),
+                probe: crate::network::Probe {
+                    connect: Some(Duration::from_millis(392)),
+                    response: Some(Duration::from_millis(666)),
+                    status: Some(200),
+                    note: None,
+                    retry_after: Duration::ZERO,
+                },
+            });
+        }
+    }
+    network
 }
 
 fn relative_luminance((r, g, b): (u8, u8, u8)) -> f64 {
@@ -323,9 +353,9 @@ fn the_total_survives_a_short_pane_without_a_double_frame() {
     let (text, _) = render(&sample_usage(), 80, 13);
     assert!(text.contains("累计"), "{text}");
     assert!(text.contains("126.3B"), "{text}");
+    assert!(text.contains("$1.25") && text.contains("$318.6"), "{text}");
     assert!(!text.contains('╔') && !text.contains('╚'));
     assert!(!text.contains("历史累计"), "{text}");
-    // The money column needs a wider pane than 80 columns can spare.
     let (wide, _) = render(&sample_usage(), 140, 13);
     assert!(wide.contains("126.3B") && wide.contains("$318.6"), "{wide}");
 }
@@ -344,8 +374,8 @@ fn the_lower_region_stays_fixed_when_the_quota_list_scrolls() {
     )
     .len() as u16;
     let (_, bottom) = right_rects(right, needed);
-    let (_, quota_area) = bottom_rects(bottom.expect("lower region"), &network, Instant::now());
-    let quota_area = quota_area.expect("quota panel");
+    let rects = bottom_rects(bottom.expect("lower region"), &usage, &network, Instant::now());
+    let quota_area = rects.quota.expect("quota panel");
 
     let mut terminal = Terminal::new(TestBackend::new(160, 50)).unwrap();
     let mut view = View::default();
@@ -396,6 +426,90 @@ fn the_lower_region_stays_fixed_when_the_quota_list_scrolls() {
     }
     assert!(changed > 0, "the quota list did not move");
     assert!(view.max_scroll > 0);
+}
+
+#[test]
+fn the_ai_column_splits_a_trend_over_a_bottom_aligned_route_grid() {
+    let usage = sample_usage();
+    let network = network_fixture();
+    let right = Rect::new(sidebar_width(120), 0, 120 - sidebar_width(120), 47);
+    let needed = token_panel_lines(
+        &usage,
+        Rect::new(right.x + 1, right.y + 1, right.width - 2, u16::MAX),
+    )
+    .len() as u16;
+    let (_, bottom) = right_rects(right, needed);
+    let bottom = bottom.expect("lower region");
+    let rects = bottom_rects(bottom, &usage, &network, Instant::now());
+    let trend = rects.trend.expect("trend panel");
+    let routes = rects.network.expect("route grid panel");
+    let quota = rects.quota.expect("quota panel");
+    // The route grid sits at the bottom at its natural height; the trend takes
+    // every row above it.
+    assert_eq!(routes.bottom(), bottom.bottom(), "{routes:?} vs {bottom:?}");
+    assert_eq!(trend.height + routes.height, bottom.height);
+    assert_eq!(trend.bottom(), routes.y);
+    assert!(trend.height > routes.height, "{trend:?} {routes:?}");
+    assert_eq!(routes.width, 44, "{routes:?}");
+    assert_eq!(quota.width, 31, "{quota:?}");
+
+    let mut terminal = Terminal::new(TestBackend::new(120, 48)).unwrap();
+    let mut view = View::default();
+    terminal
+        .draw(|frame| {
+            super::draw(
+                frame,
+                &SystemStats::default(),
+                &[],
+                &usage,
+                &network,
+                &remote_fixture(),
+                &mut view,
+                100,
+            )
+        })
+        .unwrap();
+    let text = buffer_text(terminal.backend().buffer());
+    assert_eq!(text.matches("Token 趋势 · 最近24小时").count(), 1, "{text}");
+    // The 24H model table is restored inside the token panel.
+    assert_eq!(text.matches("模型用量 · 最近24小时").count(), 1, "{text}");
+    let buffer = terminal.backend().buffer();
+    let area_text = |area: Rect| {
+        (area.y + 1..area.bottom() - 1)
+            .map(|y| {
+                let mut row = String::new();
+                let mut x = area.x + 1;
+                while x < area.right() - 1 {
+                    let symbol = buffer[(x, y)].symbol();
+                    row.push_str(symbol);
+                    x += columns(symbol).max(1) as u16;
+                }
+                row.trim_end().to_owned()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let trend_text = area_text(trend);
+    assert!(trend_text.contains("峰值 96.0M"), "{trend_text}");
+    assert!(trend_text.contains('│'), "{trend_text}");
+    let route_text = area_text(routes);
+    let route_rows: Vec<_> = route_text.lines().collect();
+    assert!(
+        route_rows
+            .iter()
+            .any(|row| row.contains("Codex") && row.contains("OpenCode Go")),
+        "{route_text}"
+    );
+    assert!(
+        route_rows
+            .iter()
+            .any(|row| row.contains("SuperGrok") && row.contains("AGY")),
+        "{route_text}"
+    );
+    // Cross rules separate the four routes like a table.
+    assert!(route_text.contains('┼'), "{route_text}");
+    assert!(route_text.contains('│'), "{route_text}");
+    assert!(!area_text(quota).contains('━'), "{text}");
 }
 
 #[test]
@@ -469,8 +583,11 @@ fn remote_space_is_reserved_only_after_all_local_metric_rows_fit() {
         terminal
             .draw(|frame| draw(frame, &local, &[], &UsageStats::default(), &mut view, 100))
             .unwrap();
-        let (local_area, remote_area) =
-            left_rects(Rect::new(0, 0, sidebar_width(120), height - 1), 192);
+        let (local_area, remote_area) = left_rects(
+            Rect::new(0, 0, sidebar_width(120), height - 1),
+            &local,
+            &remote_fixture(),
+        );
         let text = buffer_text(terminal.backend().buffer());
         let local_text = text
             .lines()
@@ -494,6 +611,58 @@ fn remote_space_is_reserved_only_after_all_local_metric_rows_fit() {
         }
         assert_eq!(remote_area.is_some(), height >= 18, "height {height}");
     }
+}
+
+#[test]
+fn both_trend_graphs_share_one_height_and_a_fixed_scale() {
+    const BARS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+    let local = SystemStats {
+        cpu: Some(12.),
+        cores: vec![5.; 12],
+        cpu_history: std::iter::repeat_n(40., 44).collect(),
+        ..SystemStats::default()
+    };
+    let remote = remote_fixture();
+    let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
+    let mut view = View::default();
+    terminal
+        .draw(|frame| {
+            super::draw(
+                frame,
+                &local,
+                &[],
+                &sample_usage(),
+                &crate::network::NetworkState::new(false, Duration::from_secs(10)),
+                &remote,
+                &mut view,
+                100,
+            )
+        })
+        .unwrap();
+    let buffer = terminal.backend().buffer();
+    let text = buffer_text(buffer);
+    assert_eq!(text.matches("CPU 趋势").count(), 2, "{text}");
+    assert_eq!(text.matches("0–100%").count(), 2, "{text}");
+    let column = Rect::new(0, 0, sidebar_width(120), 39);
+    let (local_area, remote_area) = left_rects(column, &local, &remote);
+    let remote_area = remote_area.expect("remote panel");
+    let local_plot = local_area.height
+        - resources::chrome_rows(local_area.width, local.cores.len(), false, false);
+    let remote_plot = remote_area.height
+        - resources::chrome_rows(remote_area.width, remote.stats.cores.len(), true, false);
+    assert_eq!(local_plot, remote_plot);
+    assert!(local_plot >= resources::MIN_PLOT_ROWS);
+    let bar_rows = |area: Rect| {
+        (area.y..area.bottom())
+            .filter(|y| {
+                (area.x..area.right())
+                    .any(|x| BARS.contains(&buffer[(x, *y)].symbol().chars().next().unwrap()))
+            })
+            .count()
+    };
+    // Both hosts peak at 40%, so both graphs fill the same number of rows.
+    assert_eq!(bar_rows(local_area), bar_rows(remote_area));
+    assert!(bar_rows(local_area) >= 2);
 }
 
 #[test]
@@ -577,10 +746,10 @@ fn the_layout_splits_system_left_and_ai_right() {
     ] {
         assert!(text.contains(label), "missing {label}: {text}");
     }
-    // Both model tables come from the same renderer, so both keep every column.
+    // Both the 24H and monthly model tables share the same column format.
     assert_eq!(text.matches("IN(缓存)").count(), 2, "{text}");
     assert_eq!(text.matches("THINK").count(), 2, "{text}");
-    // The five periods share a single row.
+    // The five periods share a row; their money sits in the next one.
     let rows: Vec<_> = text.lines().collect();
     let summary = rows
         .iter()
@@ -590,6 +759,39 @@ fn the_layout_splits_system_left_and_ai_right() {
         assert!(summary.contains(label), "missing {label}: {summary}");
     }
     assert_eq!(rows.iter().filter(|row| row.contains("当日")).count(), 1);
+    let money = rows
+        .iter()
+        .find(|row| row.contains("$1.25"))
+        .unwrap_or_else(|| panic!("no money row: {text}"));
+    assert!(!money.contains("当日"), "{money}");
+}
+
+#[test]
+fn the_left_column_loses_four_columns_to_the_ai_side() {
+    for (width, expected) in [(80, 28), (100, 36), (115, 42), (120, 44), (140, 44), (160, 44)] {
+        assert_eq!(sidebar_width(width), expected, "width={width}");
+    }
+    let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
+    let mut view = View::default();
+    terminal
+        .draw(|frame| {
+            super::draw(
+                frame,
+                &SystemStats::default(),
+                &[],
+                &sample_usage(),
+                &crate::network::NetworkState::new(false, Duration::from_secs(10)),
+                &remote_fixture(),
+                &mut view,
+                100,
+            )
+        })
+        .unwrap();
+    let buffer = terminal.backend().buffer();
+    assert_eq!(buffer[(43, 0)].symbol(), "╮");
+    assert_eq!(buffer[(44, 0)].symbol(), "╭");
+    let text = buffer_text(buffer);
+    assert!(text.contains("$1.25"), "{text}");
 }
 
 #[test]
@@ -671,6 +873,27 @@ fn layout_preview_fixtures() {
         let (text, _) = render(&sample_usage(), width, height);
         println!("RATATUI BUFFER {width}x{height}\n{text}\nEND BUFFER");
     }
+    let mut terminal = Terminal::new(TestBackend::new(120, 48)).unwrap();
+    let mut view = View::default();
+    let network = network_fixture();
+    terminal
+        .draw(|frame| {
+            super::draw(
+                frame,
+                &SystemStats::default(),
+                &[],
+                &sample_usage(),
+                &network,
+                &remote_fixture(),
+                &mut view,
+                100,
+            )
+        })
+        .unwrap();
+    println!(
+        "RATATUI BUFFER 120x48\n{}\nEND BUFFER",
+        buffer_text(terminal.backend().buffer())
+    );
     resources::print_preview_fixtures();
     quota::print_preview_fixtures();
 }
