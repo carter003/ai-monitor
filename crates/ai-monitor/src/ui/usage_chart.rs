@@ -9,10 +9,9 @@ use ratatui::{
 };
 
 const DAY_END: usize = 24;
-const BAR_PARTS: [char; 9] = [' ', '▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
 
 /// Draw today's hours on a fixed day axis, with evenly spaced main ticks and
-/// eighth-cell bar heights. The latest hour never stretches to the right edge.
+/// single-column stems. The latest hour never stretches to the right edge.
 pub(super) fn lines(usage: &UsageStats, width: u16, height: usize) -> Vec<Line<'static>> {
     if width == 0 || height == 0 {
         return vec![];
@@ -44,60 +43,53 @@ pub(super) fn lines(usage: &UsageStats, width: u16, height: usize) -> Vec<Line<'
     let cols = width;
     // Header + axis + labels; the rest are plot rows.
     let plot_rows = height.saturating_sub(3).min(64);
-    let gutter = y_gutter(peak, cols);
+    let scale = Scale::new(peak);
+    let y_labels = scale.labels(plot_rows);
+    let gutter = y_gutter(&scale, cols);
     let plot = Plot::new(cols - gutter);
     let label_w = gutter.saturating_sub(1);
     let left = (cols - gutter - plot.cols) / 2;
 
     let mut grid = vec![vec![' '; plot.cols]; plot_rows];
-    if peak > 0 {
-        for (row, cells) in grid.iter_mut().enumerate() {
-            if y_label_on_row(row, plot_rows, peak).is_some() {
-                cells.fill('┄');
-            }
+    for (row, cells) in grid.iter_mut().enumerate() {
+        if y_labels[row].is_some() {
+            cells.fill('┄');
         }
-        for (index, hours) in today.chunks(plot.hours_per_bar).enumerate() {
-            // Narrow plots preserve the highest hourly value in each time
-            // slot, never a sum that would masquerade as an hourly peak.
-            let tokens = hours.iter().copied().max().unwrap_or(0);
-            if tokens == 0 || plot_rows == 0 {
-                continue;
-            }
-            let units = ((tokens as u128 * (plot_rows * 8) as u128 / peak as u128) as usize)
-                .clamp(1, plot_rows * 8);
-            let x = plot.x(index * plot.hours_per_bar);
-            let bar_width = plot.stride.saturating_sub(1).max(1);
-            for (row, cells) in grid.iter_mut().enumerate() {
-                let parts = units.saturating_sub((plot_rows - row - 1) * 8).min(8);
-                if parts > 0 {
-                    for cell in cells.iter_mut().skip(x).take(bar_width) {
-                        *cell = BAR_PARTS[parts];
-                    }
-                }
-            }
+    }
+    for (index, hours) in today.chunks(plot.hours_per_slot).enumerate() {
+        // Narrow plots preserve the highest hourly value in each time
+        // slot, never a sum that would masquerade as an hourly peak.
+        let tokens = hours.iter().copied().max().unwrap_or(0);
+        if tokens == 0 || plot_rows == 0 {
+            continue;
+        }
+        // Floor to whole rows on the same scale as the ticks. The upper
+        // bound is strictly above the peak, so two or more plot rows always
+        // leave at least one complete row above the tallest stem.
+        let stem_height =
+            ((tokens as u128 * plot_rows as u128 / scale.upper) as usize).clamp(1, plot_rows);
+        let x = plot.x(index * plot.hours_per_slot);
+        for cells in grid.iter_mut().skip(plot_rows - stem_height) {
+            cells[x] = '│';
         }
     }
 
-    let header = if plot.hours_per_bar == 1 {
+    let header = if plot.hours_per_slot == 1 {
         format!(" 峰值 {}", compact(peak))
     } else {
-        format!(" {}h峰值 {}", plot.hours_per_bar, compact(peak))
+        format!(" {}h峰值 {}", plot.hours_per_slot, compact(peak))
     };
     let mut rows = Vec::with_capacity(height.min(67));
     rows.push(Line::styled(truncate(&header, width), muted));
     for (row, cells) in grid.into_iter().enumerate() {
-        let (label, glyph) = match y_label_on_row(row, plot_rows, peak) {
+        let (label, glyph) = match y_labels[row].as_deref() {
             Some(label) => (label, '┤'),
-            None => (String::new(), '│'),
+            None => ("", '│'),
         };
         let mut spans = vec![Span::raw(" ".repeat(left))];
-        spans.extend(y_spans(&label, label_w, glyph));
+        spans.extend(y_spans(label, label_w, glyph));
         spans.extend(cells.into_iter().map(|glyph| {
-            let color = if BAR_PARTS[1..].contains(&glyph) {
-                CYAN
-            } else {
-                TRACK
-            };
+            let color = if glyph == '│' { CYAN } else { TRACK };
             Span::styled(glyph.to_string(), Style::default().fg(color))
         }));
         rows.push(Line::from(spans));
@@ -134,8 +126,7 @@ pub(super) fn lines(usage: &UsageStats, width: u16, height: usize) -> Vec<Line<'
 /// two columns give *both* endpoint labels the same alignment.
 struct Plot {
     cols: usize,
-    stride: usize,
-    hours_per_bar: usize,
+    hours_per_slot: usize,
     span: usize,
 }
 
@@ -147,14 +138,13 @@ impl Plot {
         } else {
             available_span
         };
-        let bars = [24, 12, 8, 4, 2, 1]
+        let slots = [24, 12, 8, 4, 2, 1]
             .into_iter()
-            .find(|&bars| bars <= span)
+            .find(|&slots| slots <= span)
             .unwrap_or(1);
         Self {
             cols: (span + 2).min(available),
-            stride: (span / bars).max(1),
-            hours_per_bar: DAY_END / bars,
+            hours_per_slot: DAY_END / slots,
             span,
         }
     }
@@ -177,32 +167,91 @@ impl Plot {
     }
 }
 
+/// A little headroom and at most four round intervals. u128 keeps the
+/// upper bound valid even when a single hour contains u64::MAX tokens.
+struct Scale {
+    upper: u128,
+    step: u128,
+}
+
+impl Scale {
+    fn new(peak: u64) -> Self {
+        if peak == 0 {
+            return Self {
+                upper: 200_000_000,
+                step: 50_000_000,
+            };
+        }
+        let target = (u128::from(peak) * 115).div_ceil(100);
+        let step = nice_step(target.div_ceil(4));
+        Self {
+            upper: target.div_ceil(step) * step,
+            step,
+        }
+    }
+
+    fn labels(&self, plot_rows: usize) -> Vec<Option<String>> {
+        let mut labels = vec![None; plot_rows];
+        // Highest first: on short plots, keep only one tick per row and
+        // leave ticks that round down to zero to the baseline's 0 label.
+        for index in (1..=self.upper / self.step).rev() {
+            let value = index * self.step;
+            let rows = (value * plot_rows as u128 / self.upper) as usize;
+            let row = plot_rows - rows;
+            if row < plot_rows && labels[row].is_none() {
+                labels[row] = Some(axis_label(value));
+            }
+        }
+        labels
+    }
+}
+
+fn nice_step(minimum: u128) -> u128 {
+    let mut magnitude = 1;
+    loop {
+        for factor in [1, 2, 5] {
+            let step = magnitude * factor;
+            if step >= minimum {
+                return step;
+            }
+        }
+        magnitude *= 10;
+    }
+}
+
+/// Round tick values have at most one decimal in the selected unit. Unlike
+/// the exact peak readout, whole ticks read 50M / 100M, without a trailing .0.
+fn axis_label(value: u128) -> String {
+    let (unit, suffix) = if value >= 1_000_000_000 {
+        (1_000_000_000, "B")
+    } else if value >= 1_000_000 {
+        (1_000_000, "M")
+    } else if value >= 1_000 {
+        (1_000, "K")
+    } else {
+        return value.to_string();
+    };
+    let whole = value / unit;
+    let fraction = value % unit * 10 / unit;
+    if fraction == 0 {
+        format!("{whole}{suffix}")
+    } else {
+        format!("{whole}.{fraction}{suffix}")
+    }
+}
+
 /// Keep all 24 hourly slots before spending columns on the Y-axis.
-fn y_gutter(peak: u64, width: usize) -> usize {
-    let gutter = compact(peak).len().max(1) + 1;
+fn y_gutter(scale: &Scale, width: usize) -> usize {
+    let gutter = (1..=scale.upper / scale.step)
+        .map(|index| axis_label(index * scale.step).len())
+        .max()
+        .unwrap_or(1)
+        + 1;
     if width >= gutter + DAY_END + 2 {
         gutter
     } else {
         0
     }
-}
-
-fn y_label_on_row(row: usize, plot_rows: usize, peak: u64) -> Option<String> {
-    if peak == 0 || plot_rows == 0 {
-        return None;
-    }
-    if row == 0 {
-        return Some(compact(peak));
-    }
-    if plot_rows < 3 {
-        return None;
-    }
-    let half = peak / 2;
-    if half == 0 || compact(half) == compact(peak) {
-        return None;
-    }
-    let mid_row = plot_rows / 2;
-    (row == mid_row && mid_row > 0).then(|| compact(half))
 }
 
 fn y_spans(label: &str, label_w: usize, glyph: char) -> Vec<Span<'static>> {
@@ -222,7 +271,7 @@ mod tests {
     use crate::model::HourUsage;
 
     fn sample() -> UsageStats {
-        at_hour(23, |hour| if hour == 12 { 120_000_000 } else { 1_000_000 })
+        at_hour(23, |hour| if hour == 12 { 113_800_000 } else { 1_000_000 })
     }
 
     fn text(rows: &[Line<'_>]) -> String {
@@ -255,6 +304,19 @@ mod tests {
             .collect()
     }
 
+    // Match data styling as well as the glyph, excluding the gray Y-axis.
+    fn stems(row: &Line<'_>) -> Vec<usize> {
+        let mut x = 0;
+        let mut positions = vec![];
+        for span in &row.spans {
+            if span.style.fg == Some(CYAN) && span.content == "│" {
+                positions.push(x);
+            }
+            x += span.width();
+        }
+        positions
+    }
+
     fn label_positions(row: &Line<'_>) -> Vec<usize> {
         let label = row.to_string();
         ["00", "06", "12", "18", "24"]
@@ -264,7 +326,7 @@ mod tests {
     }
 
     #[test]
-    fn axis_labels_have_uniform_spacing_and_bars_cover_the_day_at_every_normal_width() {
+    fn axis_labels_have_uniform_spacing_and_stems_cover_the_day_at_every_normal_width() {
         for width in 33..=160 {
             let rows = lines(&at_hour(23, |_| 120_000_000), width, 8);
             assert_eq!(rows.len(), 8);
@@ -292,28 +354,26 @@ mod tests {
                     .all(|(&tick, &label)| tick == label + 1),
                 "{width}: {rendered}"
             );
-            let bars = positions(&rows[1], '█');
-            // If each hour has room for a gap, all 24 bars remain separate.
-            // Discrete terminal cells may differ by one column between hours.
-            let runs: Vec<usize> = bars
-                .iter()
-                .copied()
-                .filter(|x| !bars.contains(&x.saturating_sub(1)))
-                .collect();
-            assert!(bars.len() >= 24, "all hours visible: {width}: {rendered}");
-            assert_eq!(bars[0], ticks[0], "midnight placement: {width}: {rendered}");
+            let data = stems(&rows[5]);
+            assert_eq!(data.len(), 24, "one column per hour: {width}: {rendered}");
+            assert_eq!(data[0], ticks[0], "midnight placement: {width}: {rendered}");
             assert!(
-                bars.last().unwrap() < ticks.last().unwrap(),
-                "no hour 24 bar: {width}: {rendered}"
+                data.last().unwrap() < ticks.last().unwrap(),
+                "no hour 24 stem: {width}: {rendered}"
             );
-            if ticks[4] - ticks[0] >= 48 {
-                assert_eq!(runs.len(), 24, "{width}: {rendered}");
-                let gaps: Vec<_> = runs.windows(2).map(|pair| pair[1] - pair[0]).collect();
-                assert!(
-                    gaps.iter().max().unwrap() - gaps.iter().min().unwrap() <= 1,
-                    "{width}: {rendered}"
-                );
-            }
+            let gaps: Vec<_> = data.windows(2).map(|pair| pair[1] - pair[0]).collect();
+            assert!(
+                gaps.iter().max().unwrap() - gaps.iter().min().unwrap() <= 1,
+                "{width}: {rendered}"
+            );
+            assert!(
+                stems(&rows[1]).is_empty(),
+                "clear top row: {width}: {rendered}"
+            );
+            assert!(
+                !rendered.chars().any(|ch| ('▀'..='▟').contains(&ch)),
+                "no block bars: {width}: {rendered}"
+            );
         }
     }
 
@@ -324,7 +384,7 @@ mod tests {
                 2 | 14 => 0,
                 _ => 10_000_000,
             }),
-            58,
+            54,
             8,
         );
         let rendered = text(&rows);
@@ -332,20 +392,20 @@ mod tests {
         let start = ticks[0];
         let hour_width = (ticks[4] - start) / 24;
         assert_eq!(hour_width, 2, "{rendered}");
-        let bars = positions(&rows[1], '█');
+        let data = stems(&rows[5]);
         for hour in 0..24 {
             let should_show = hour <= 15 && hour != 2 && hour != 14;
             assert_eq!(
-                bars.contains(&(start + hour * hour_width)),
+                data.contains(&(start + hour * hour_width)),
                 should_show,
                 "hour {hour}: {rendered}"
             );
         }
-        assert!(!bars.contains(&ticks[4]), "no hour 24 bar: {rendered}");
+        assert!(!data.contains(&ticks[4]), "no hour 24 stem: {rendered}");
     }
 
     #[test]
-    fn eighth_cell_heights_keep_small_nonzero_usage_visible() {
+    fn small_nonzero_usage_stays_visible_as_thin_stems() {
         let rows = lines(
             &at_hour(23, |hour| match hour {
                 0 => 80,
@@ -357,11 +417,10 @@ mod tests {
             5,
         );
         let rendered = text(&rows);
-        assert!(
-            rendered.contains('█') && rendered.contains('▁'),
-            "{rendered}"
-        );
-        assert!(rows.iter().all(|row| row.width() <= 58), "{rendered}");
+        assert!(stems(&rows[1]).is_empty(), "{rendered}");
+        assert_eq!(stems(&rows[2]).len(), 3, "{rendered}");
+        assert!(rendered.contains("峰值 80"), "{rendered}");
+        assert!(rendered.contains("100┤"), "{rendered}");
     }
 
     #[test]
@@ -374,7 +433,7 @@ mod tests {
         let rendered = text(&rows);
         assert!(rendered.contains("2h峰值 10.0M"), "{rendered}");
         assert!(!rendered.contains("20.0M"), "{rendered}");
-        assert_eq!(positions(&rows[1], '█').len(), 1, "{rendered}");
+        assert_eq!(stems(&rows[5]).len(), 1, "{rendered}");
         let labels = label_positions(rows.last().unwrap());
         assert_eq!(labels.len(), 5, "{rendered}");
         assert!(
@@ -386,32 +445,75 @@ mod tests {
     }
 
     #[test]
-    fn y_axis_labels_peak_midpoint_and_origin() {
-        let rows = lines(&sample(), 48, 8);
+    fn y_axis_uses_round_intervals_and_preserves_the_exact_peak_readout() {
+        let rows = lines(&sample(), 48, 11);
         let rendered = text(&rows);
-        assert!(rendered.contains("峰值 120.0M"), "{rendered}");
-        assert!(rows[1].to_string().contains("120.0M┤"), "{rendered}");
-        assert!(rendered.contains("60.0M┤"), "{rendered}");
-        let axis = rows[rows.len() - 2].to_string();
-        assert!(axis.trim_start().starts_with("0└"), "{axis}");
+        assert!(rows[0].to_string().contains("峰值 113.8M"), "{rendered}");
+        for label in ["150M┤", "100M┤", "50M┤"] {
+            assert!(rendered.contains(label), "missing {label}: {rendered}");
+        }
         assert!(
-            rows[1..rows.len() - 2]
-                .iter()
-                .all(|row| row.to_string().contains('┤') || row.to_string().contains('│')),
+            !rendered.contains("56.9M") && !rendered.contains("113.8M┤"),
             "{rendered}"
         );
+        assert!(stems(&rows[1]).is_empty(), "{rendered}");
+        let axis = rows[rows.len() - 2].to_string();
+        assert!(axis.trim_start().starts_with("0└"), "{axis}");
+        let rounded_peak = text(&lines(&at_hour(23, |_| 150_000_000), 48, 11));
+        for label in ["200M┤", "150M┤", "100M┤", "50M┤"] {
+            assert!(
+                rounded_peak.contains(label),
+                "missing {label}: {rounded_peak}"
+            );
+        }
+    }
+
+    #[test]
+    fn every_plot_with_two_rows_has_headroom_even_at_tiny_and_maximum_values() {
+        for peak in [1, 80, 113_800_000, 150_000_000, u64::MAX] {
+            for height in 5..=20 {
+                let rows = lines(&at_hour(23, |_| peak), 80, height);
+                let rendered = text(&rows);
+                assert!(
+                    stems(&rows[1]).is_empty(),
+                    "{peak}, height {height}: {rendered}"
+                );
+                assert_eq!(
+                    stems(&rows[rows.len() - 3]).len(),
+                    24,
+                    "{peak}, height {height}: {rendered}"
+                );
+                assert!(rows.iter().all(|row| row.width() <= 80), "{rendered}");
+            }
+        }
+    }
+
+    #[test]
+    fn short_plots_do_not_overlap_tick_labels_or_replace_the_zero_origin() {
+        for height in 4..=6 {
+            let rows = lines(&sample(), 48, height);
+            let rendered = text(&rows);
+            for row in &rows[1..rows.len() - 2] {
+                assert!(row.to_string().matches('┤').count() <= 1, "{rendered}");
+            }
+            assert!(
+                rows[rows.len() - 2]
+                    .to_string()
+                    .trim_start()
+                    .starts_with("0└"),
+                "{rendered}"
+            );
+        }
     }
 
     #[test]
     fn idle_missing_and_failed_data_stay_readable() {
         let mut usage = at_hour(23, |_| 0);
-        let flat = text(&lines(&usage, 42, 5));
+        let rows = lines(&usage, 42, 8);
+        let flat = text(&rows);
         assert!(flat.contains("峰值 0"), "{flat}");
-        assert!(!flat.contains('┤'), "{flat}");
-        assert!(
-            !flat.chars().any(|ch| BAR_PARTS[1..].contains(&ch)),
-            "{flat}"
-        );
+        assert!(flat.contains("200M┤"), "{flat}");
+        assert!(rows.iter().all(|row| stems(row).is_empty()), "{flat}");
         for label in ["00", "06", "12", "18", "24"] {
             assert!(flat.contains(label), "{flat}");
         }

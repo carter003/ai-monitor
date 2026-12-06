@@ -1,5 +1,5 @@
-//! Two-line period summary: vertical labels beside right-aligned token and
-//! money values. A pane that cannot fit all five periods wraps
+//! Two-line period summary: compact, centered groups of vertical labels beside
+//! right-aligned token and money values. A pane that cannot fit all five periods wraps
 //! whole groups (a token row and its money row); no line overflows.
 
 use super::{CYAN, INK, MUTED, columns, compact, money, truncate};
@@ -103,13 +103,19 @@ fn metrics_row(
     let mut spans = Vec::new();
     for (index, item) in items.iter().enumerate() {
         let cell = widths[index];
-        if cell == 1 {
+        // Keep the label next to a compact numeric column. Extra cell width
+        // belongs outside the group, not between its label and values.
+        let content = cell_width(item).min(cell);
+        let padding = cell - content;
+        let left_pad = padding / 2;
+        spans.push(Span::raw(" ".repeat(left_pad)));
+        if content == 1 {
             spans.push(Span::styled("…", Style::default().fg(MUTED)));
         } else {
-            let label_cols = label_width(item).min(cell.saturating_sub(2));
+            let label_cols = label_width(item).min(content.saturating_sub(2));
             let label = truncate(&item.labels[usize::from(money_row)], label_cols);
             let label_pad = label_cols - columns(&label);
-            let value_cols = cell.saturating_sub(label_cols + 1);
+            let value_cols = content.saturating_sub(label_cols + 1);
             let raw_value = if money_row { &item.cost } else { &item.tokens };
             // An incomplete number could be mistaken for a smaller amount.
             let value = if columns(raw_value) <= value_cols {
@@ -127,6 +133,7 @@ fn metrics_row(
                 Style::default().fg(color).add_modifier(Modifier::BOLD),
             ));
         }
+        spans.push(Span::raw(" ".repeat(padding - left_pad)));
         if index + 1 < items.len() {
             spans.push(if separator.muted {
                 Span::styled(separator.text, Style::default().fg(MUTED))

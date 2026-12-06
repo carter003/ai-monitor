@@ -72,9 +72,43 @@ fn a_wide_pane_puts_money_below_the_periods_in_the_same_columns() {
     );
     assert_eq!(rows[0].width(), 120);
     assert_eq!(rows[1].width(), 120);
-    assert!(money.ends_with("$137"), "unused trailing space: {money}");
+    assert!(money.trim_end().ends_with("$137"), "{money}");
     assert_eq!(money.matches("$548.8").count(), 3, "{money}");
     assert!(!rendered.contains("历史累计"), "{rendered}");
+}
+
+#[test]
+fn wide_cells_center_compact_label_and_value_groups() {
+    let expected = [
+        ("当   1.0B", "日 $146.3"),
+        ("本   4.2B", "周 $548.8"),
+        ("本   4.2B", "月 $548.8"),
+        ("累  4   4.2B", "计 天 $548.8"),
+        ("平 1.1B", "均 $137"),
+    ];
+    for width in [80, 120, 240] {
+        let rows = lines(&usage(), width);
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().all(|row| row.width() == width));
+        let top = rows[0].to_string();
+        let bottom = rows[1].to_string();
+        let top_cells: Vec<_> = top.split(" │ ").collect();
+        let bottom_cells: Vec<_> = bottom.split(" │ ").collect();
+        assert_eq!(top_cells.len(), 5, "{top}");
+        assert_eq!(bottom_cells.len(), 5, "{bottom}");
+        for ((top, bottom), (expected_top, expected_bottom)) in
+            top_cells.iter().zip(&bottom_cells).zip(expected)
+        {
+            // The visible group stays compact as the terminal gets wider.
+            assert_eq!(top.trim(), expected_top, "width={width}");
+            assert_eq!(bottom.trim(), expected_bottom, "width={width}");
+            for cell in [top, bottom] {
+                let left = columns(cell) - columns(cell.trim_start());
+                let right = columns(cell) - columns(cell.trim_end());
+                assert!(left.abs_diff(right) <= 1, "width={width}: {cell:?}");
+            }
+        }
+    }
 }
 
 #[test]
@@ -206,7 +240,7 @@ fn label_token_and_money_styles_remain_intact() {
         .draw(|frame| frame.render_widget(Paragraph::new(rows.clone()), frame.area()))
         .unwrap();
     let buffer = terminal.backend().buffer();
-    let label = &buffer[(0, 0)];
+    let label = &buffer[(positions(&periods, "当")[0] as u16, 0)];
     let token = &buffer[(positions(&periods, "1.0B")[0] as u16, 0)];
     let cost = &buffer[(positions(&money, "$146.3")[0] as u16, 1)];
     assert_eq!(label.fg, MUTED);
