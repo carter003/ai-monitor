@@ -423,7 +423,9 @@ const NETWORK_NARROW: u16 = 30;
 const QUOTA_PREFERRED_WIDTH: u16 = 26;
 /// Compact quotas drop margins and use the actual field widths first.
 const QUOTA_MIN_WIDTH: u16 = 19;
-const PANEL_GAP: u16 = 1;
+// Adjacent border cells keep their strokes one column apart. Reclaim the
+// former empty gutter for the trend's independent Y-axis column.
+const PANEL_GAP: u16 = 0;
 /// Borders plus CPU/MEM/SWP/硬盘/NET/DSK/LOAD.
 const MIN_REMOTE_HEIGHT: u16 = 9;
 /// Borders plus one notice row for a host that is not configured or has not

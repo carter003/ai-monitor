@@ -12,9 +12,11 @@ use ratatui::{
 const DAY_END: usize = 24;
 const FIXED_TIME_SPAN: usize = 48;
 const Y_LABEL_WIDTH: usize = 2;
-/// Two compact Y-label columns plus 49 coordinates from 00 through 24.
-/// The Y-axis shares the 00 coordinate; endpoint labels need no extra column.
-pub(super) const MIN_FIXED_INNER_WIDTH: u16 = (Y_LABEL_WIDTH + FIXED_TIME_SPAN + 1) as u16;
+const Y_AXIS_WIDTH: usize = 1;
+/// Two Y-label columns, an independent Y-axis, then 49 coordinates from 00
+/// through 24. Midnight data and the Y-axis never occupy the same column.
+pub(super) const MIN_FIXED_INNER_WIDTH: u16 =
+    (Y_LABEL_WIDTH + Y_AXIS_WIDTH + FIXED_TIME_SPAN + 1) as u16;
 
 /// Draw today's real half-hour buckets on a fixed day axis, with evenly
 /// spaced main ticks and one thin stem per bucket. Future slots stay empty.
@@ -73,14 +75,16 @@ pub(super) fn lines(usage: &UsageStats, width: u16, height: usize) -> Vec<Line<'
     let y_labels = scale.labels(plot_rows);
     // Keep the Y labels at two columns. On tiny panes, their first column
     // becomes the left half of 00's label instead of an extra plot margin.
-    let label_w = if width > Y_LABEL_WIDTH + DAY_END {
+    let label_w = if width > Y_LABEL_WIDTH + Y_AXIS_WIDTH + DAY_END {
         Y_LABEL_WIDTH
     } else {
         0
     };
     let label_space = label_w.max(1).min(width.saturating_sub(1));
-    let plot = Plot::new(width - label_space);
-    let left = (width - label_space - plot.cols) / 2;
+    let axis_space = usize::from(label_w > 0);
+    let prefix_width = label_space + axis_space;
+    let plot = Plot::new(width - prefix_width);
+    let left = (width - prefix_width - plot.cols) / 2;
 
     let mut grid = vec![vec![' '; plot.cols]; plot_rows];
     for (row, cells) in grid.iter_mut().enumerate() {
@@ -151,42 +155,45 @@ pub(super) fn lines(usage: &UsageStats, width: u16, height: usize) -> Vec<Line<'
             Span::raw(" ".repeat(left)),
             Span::styled(format!("{label:>label_space$}"), muted),
         ];
-        spans.extend(cells.into_iter().enumerate().map(|(column, mut glyph)| {
-            let is_data = glyph == '│';
-            // Midnight uses the Y-axis column. Its data is cyan; an empty
-            // midnight leaves the ordinary gray axis and reference ticks.
-            if column == 0 && label_w > 0 && !is_data {
-                glyph = if y_labels[row].is_some() {
-                    '┤'
-                } else {
-                    '│'
-                };
-            }
-            let color = if is_data { CYAN } else { TRACK };
+        if axis_space > 0 {
+            let axis = if y_labels[row].is_some() {
+                "┤"
+            } else {
+                "│"
+            };
+            spans.push(Span::styled(axis, track));
+        }
+        spans.extend(cells.into_iter().map(|glyph| {
+            let color = if glyph == '│' { CYAN } else { TRACK };
             Span::styled(glyph.to_string(), Style::default().fg(color))
         }));
         rows.push(Line::from(spans));
     }
     if rows.len() < height {
         let mut axis = vec!['─'; plot.cols];
-        for &hour in plot.ticks() {
-            axis[plot.x(hour * 2)] = '┬';
-        }
-        if label_w > 0 {
-            axis[0] = '└';
+        // The full plot marks every hour (two columns), independently of
+        // its sparse number labels. Compact plots mark only exact positions.
+        for hour in 0..=DAY_END {
+            if (hour * 2 * plot.span).is_multiple_of(FIXED_TIME_SPAN) {
+                axis[plot.x(hour * 2)] = '┬';
+            }
         }
         let label = if label_w > 0 { "0" } else { "" };
-        rows.push(Line::from(vec![
+        let mut spans = vec![
             Span::raw(" ".repeat(left)),
             Span::styled(format!("{label:>label_space$}"), muted),
-            Span::styled(axis.into_iter().collect::<String>(), track),
-        ]));
+        ];
+        if axis_space > 0 {
+            spans.push(Span::styled("└", track));
+        }
+        spans.push(Span::styled(axis.into_iter().collect::<String>(), track));
+        rows.push(Line::from(spans));
     }
     if rows.len() < height {
-        let mut labels = vec![' '; left + label_space + plot.cols];
-        for &hour in plot.ticks() {
+        let mut labels = vec![' '; left + prefix_width + plot.cols];
+        for &hour in plot.label_hours() {
             let label = format!("{hour:02}");
-            let Some(start) = (left + label_space + plot.x(hour * 2)).checked_sub(1) else {
+            let Some(start) = (left + prefix_width + plot.x(hour * 2)).checked_sub(1) else {
                 continue;
             };
             if start + label.len() <= labels.len() {
@@ -228,7 +235,7 @@ impl Plot {
         half_hour * self.span / FIXED_TIME_SPAN
     }
 
-    fn ticks(&self) -> &'static [usize] {
+    fn label_hours(&self) -> &'static [usize] {
         if self.span >= 12 {
             &[0, 6, 12, 18, 24]
         } else if self.span >= 6 {
@@ -391,27 +398,27 @@ mod tests {
         row.to_string()
             .chars()
             .enumerate()
-            .filter_map(|(x, ch)| matches!(ch, '└' | '┬').then_some(x))
+            .filter_map(|(x, ch)| (ch == '┬').then_some(x))
             .collect()
     }
 
     #[test]
     fn fixed_axis_places_48_real_half_hour_stems_on_a_48_column_span() {
-        assert_eq!(MIN_FIXED_INNER_WIDTH, 51);
+        assert_eq!(MIN_FIXED_INNER_WIDTH, 52);
         for width in MIN_FIXED_INNER_WIDTH..=160 {
             let rows = lines(&at_half_hour(23, 30, |_, _| 120_000_000), width, 8);
             let rendered = text(&rows);
             let ticks = axis_ticks(&rows[6]);
             let labels = label_positions(&rows[7]);
-            assert_eq!(ticks.len(), 5, "{width}: {rendered}");
+            assert_eq!(ticks.len(), 25, "one tick per hour: {width}: {rendered}");
             assert_eq!(labels.len(), 5, "{width}: {rendered}");
             assert_eq!(
-                ticks[4] - ticks[0],
+                ticks[24] - ticks[0],
                 48,
                 "fixed day span: {width}: {rendered}"
             );
             assert!(
-                ticks.windows(2).all(|pair| pair[1] - pair[0] == 12),
+                ticks.windows(2).all(|pair| pair[1] - pair[0] == 2),
                 "{width}: {rendered}"
             );
             assert!(
@@ -421,6 +428,7 @@ mod tests {
             assert!(
                 ticks
                     .iter()
+                    .step_by(6)
                     .zip(&labels)
                     .all(|(&tick, &label)| tick == label + 1),
                 "{width}: {rendered}"
@@ -433,7 +441,17 @@ mod tests {
             );
             assert_eq!(
                 data[0], ticks[0],
-                "midnight shares the Y-axis: {width}: {rendered}"
+                "midnight aligns with its own tick: {width}: {rendered}"
+            );
+            let y_axis = rows[6]
+                .to_string()
+                .chars()
+                .position(|ch| ch == '└')
+                .unwrap();
+            assert_eq!(data[0], y_axis + 1, "separate origins: {width}: {rendered}");
+            assert!(
+                !data.contains(&y_axis),
+                "data overwrote the Y-axis: {width}: {rendered}"
             );
             assert!(
                 data.windows(2).all(|pair| pair[1] - pair[0] == 1),
@@ -441,7 +459,7 @@ mod tests {
             );
             assert_eq!(
                 *data.last().unwrap(),
-                ticks[4] - 1,
+                ticks[24] - 1,
                 "23:30 before the 24 boundary: {width}: {rendered}"
             );
             assert!(
@@ -461,14 +479,14 @@ mod tests {
     }
 
     #[test]
-    fn minimal_fixed_width_reuses_the_origin_and_keeps_both_endpoint_labels() {
+    fn minimal_fixed_width_separates_the_origins_and_keeps_both_endpoint_labels() {
         let rows = lines(&sample(), MIN_FIXED_INNER_WIDTH, 11);
         let ticks = axis_ticks(&rows[rows.len() - 2]);
-        assert_eq!(ticks, vec![2, 14, 26, 38, 50]);
+        assert_eq!(ticks, (0..=24).map(|hour| 3 + 2 * hour).collect::<Vec<_>>());
         let labels = rows.last().unwrap().to_string();
         assert_eq!(
             label_positions(rows.last().unwrap()),
-            vec![1, 13, 25, 37, 49]
+            vec![2, 14, 26, 38, 50]
         );
         assert!(labels.ends_with("24"), "{labels}");
         assert!(rows[1].to_string().starts_with("15┤"), "{}", text(&rows));
@@ -482,7 +500,7 @@ mod tests {
             assert!(rows[0].to_string().contains("紧凑"), "{width}: {rendered}");
             let ticks = axis_ticks(&rows[6]);
             let labels = label_positions(&rows[7]);
-            assert_eq!(ticks.len(), 5, "{width}: {rendered}");
+            assert!(ticks.len() >= 5, "{width}: {rendered}");
             assert_eq!(labels.len(), 5, "{width}: {rendered}");
             assert!(
                 ticks
@@ -494,6 +512,10 @@ mod tests {
                 labels
                     .windows(2)
                     .all(|pair| pair[1] - pair[0] == labels[1] - labels[0]),
+                "{width}: {rendered}"
+            );
+            assert!(
+                labels.iter().all(|label| ticks.contains(&(label + 1))),
                 "{width}: {rendered}"
             );
             let data = stems(&rows[5]);
@@ -520,7 +542,7 @@ mod tests {
             (1, 0) => 10,
             _ => 0,
         });
-        let rows = lines(&usage, 51, 13);
+        let rows = lines(&usage, 52, 13);
         let rendered = text(&rows);
         let origin = axis_ticks(&rows[11])[0];
         let heights: Vec<_> = (0..4)
@@ -549,7 +571,7 @@ mod tests {
                     10_000_000
                 }
             });
-            let rows = lines(&usage, 51, 8);
+            let rows = lines(&usage, 52, 8);
             let rendered = text(&rows);
             let ticks = axis_ticks(&rows[6]);
             let data = stems(&rows[5]);
@@ -566,7 +588,7 @@ mod tests {
                 "yesterday must not affect today's peak: {rendered}"
             );
             assert!(
-                !data.contains(&ticks[4]),
+                !data.contains(ticks.last().unwrap()),
                 "no data at the 24 boundary: {rendered}"
             );
         }
@@ -610,12 +632,12 @@ mod tests {
             ],
             ..UsageStats::default()
         };
-        let rows = lines(&usage, 51, 15);
+        let rows = lines(&usage, 52, 15);
         let rendered = text(&rows);
         assert!(rows[0].to_string().contains("重复时刻取峰值"), "{rendered}");
         assert!(rows[0].to_string().contains("峰值 20.0M"), "{rendered}");
-        assert_eq!(stems(&rows[12]), vec![4, 5], "{rendered}");
-        let heights: Vec<_> = [4, 5]
+        assert_eq!(stems(&rows[12]), vec![5, 6], "{rendered}");
+        let heights: Vec<_> = [5, 6]
             .into_iter()
             .map(|x| {
                 rows[1..13]
@@ -640,7 +662,7 @@ mod tests {
                 (1, 0) => 1,
                 _ => 0,
             }),
-            51,
+            52,
             5,
         );
         let rendered = text(&rows);
@@ -676,7 +698,7 @@ mod tests {
 
     #[test]
     fn compact_y_numbers_share_one_multiplier_and_preserve_the_exact_peak_readout() {
-        let rows = lines(&sample(), 51, 11);
+        let rows = lines(&sample(), 52, 11);
         let rendered = text(&rows);
         assert!(
             rows[0].to_string().contains("X10M 峰值 113.8M"),
@@ -693,7 +715,7 @@ mod tests {
             rows[rows.len() - 2].to_string().starts_with(" 0└"),
             "{rendered}"
         );
-        let rows = lines(&at_half_hour(23, 30, |_, _| 150_000_000), 51, 11);
+        let rows = lines(&at_half_hour(23, 30, |_, _| 150_000_000), 52, 11);
         let labels: Vec<_> = rows[1..rows.len() - 2]
             .iter()
             .map(|row| row.to_string().chars().take(2).collect::<String>())
@@ -706,7 +728,7 @@ mod tests {
     fn every_plot_with_two_rows_has_headroom_even_at_tiny_and_maximum_values() {
         for peak in [1, 80, 113_800_000, 150_000_000, u64::MAX] {
             for height in 5..=20 {
-                let rows = lines(&at_half_hour(23, 30, |_, _| peak), 51, height);
+                let rows = lines(&at_half_hour(23, 30, |_, _| peak), 52, height);
                 let rendered = text(&rows);
                 assert!(
                     stems(&rows[1]).is_empty(),
@@ -717,7 +739,7 @@ mod tests {
                     48,
                     "{peak}, height {height}: {rendered}"
                 );
-                assert!(rows.iter().all(|row| row.width() <= 51), "{rendered}");
+                assert!(rows.iter().all(|row| row.width() <= 52), "{rendered}");
                 for label in Scale::new(peak).labels(height - 3).iter().flatten() {
                     assert!(
                         label.len() <= 2 && label.chars().all(|ch| ch.is_ascii_digit()),
@@ -731,7 +753,7 @@ mod tests {
     #[test]
     fn short_plots_do_not_overlap_tick_labels_or_replace_the_zero_origin() {
         for height in 4..=6 {
-            let rows = lines(&sample(), 51, height);
+            let rows = lines(&sample(), 52, height);
             let rendered = text(&rows);
             for row in &rows[1..rows.len() - 2] {
                 assert!(row.to_string().matches('┤').count() <= 1, "{rendered}");
@@ -746,7 +768,7 @@ mod tests {
     #[test]
     fn idle_missing_and_failed_data_stay_readable() {
         let mut usage = at_half_hour(23, 30, |_, _| 0);
-        let rows = lines(&usage, 51, 8);
+        let rows = lines(&usage, 52, 8);
         let flat = text(&rows);
         assert!(rows[0].to_string().contains("X10M 峰值 0"), "{flat}");
         assert!(rows[1].to_string().starts_with("20┤"), "{flat}");
