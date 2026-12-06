@@ -221,7 +221,7 @@ fn wait_for_next(
         if remaining.is_zero() {
             return true;
         }
-        match rx.recv_timeout(remaining.min(Duration::from_millis(100))) {
+        match rx.recv_timeout(remaining) {
             Ok(()) => pending = true,
             Err(mpsc::RecvTimeoutError::Disconnected) => return false,
             _ => (),

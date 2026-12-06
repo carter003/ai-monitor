@@ -91,7 +91,6 @@ pub fn read_appended(path: &Path, tail: &mut FileTail, size: u64) -> std::io::Re
 #[derive(Debug, Default)]
 pub struct OffsetStore {
     tails: BTreeMap<String, FileTail>,
-    baselined: std::collections::HashSet<String>,
     /// `true` when the store was built from a persisted cursor: the collector
     /// has run before, so an unseen-but-live file is a *new* log (collect it
     /// from zero) rather than part of the historical corpus (baseline it).
@@ -124,7 +123,6 @@ impl OffsetStore {
             .unwrap_or_default();
         Self {
             tails,
-            baselined: Default::default(),
             resumed: cursor.is_some(),
         }
     }
@@ -143,14 +141,13 @@ impl OffsetStore {
 
     /// Whether `path` already carries a watermark (loaded or baselined this run).
     pub fn is_known(&self, path: &Path) -> bool {
-        self.tails
-            .contains_key(&path.to_string_lossy().into_owned())
+        self.tails.contains_key(path.to_string_lossy().as_ref())
     }
 
     /// The persisted watermarks, for tests and diagnostics.
     pub fn offset_for(&self, path: &Path) -> Option<u64> {
         self.tails
-            .get(&path.to_string_lossy().into_owned())
+            .get(path.to_string_lossy().as_ref())
             .map(|tail| tail.offset)
     }
 
@@ -158,7 +155,6 @@ impl OffsetStore {
     /// no watermark yet. Returns the offset to persist.
     pub fn baseline(&mut self, path: &Path, size: u64) -> u64 {
         let key = path.to_string_lossy().into_owned();
-        self.baselined.insert(key.clone());
         let tail = self.tails.entry(key).or_default();
         tail.residue.clear();
         tail.residue_start = size;
@@ -167,7 +163,7 @@ impl OffsetStore {
     }
 
     pub fn forget(&mut self, path: &Path) {
-        self.tails.remove(&path.to_string_lossy().into_owned());
+        self.tails.remove(path.to_string_lossy().as_ref());
     }
 
     pub fn cursor(&self) -> String {

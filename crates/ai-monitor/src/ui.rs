@@ -129,15 +129,16 @@ pub fn draw(
         right.width.saturating_sub(2),
         u16::MAX,
     );
-    let needed = token_panel_lines(usage, inner_probe)
-        .len()
-        .min(u16::MAX as usize) as u16;
+    let full_lines = token_panel_lines(usage, inner_probe);
+    let needed = full_lines.len().min(u16::MAX as usize) as u16;
     let (token_area, bottom) = right_rects(right, needed);
     let token_inner = panel(frame, token_area, " 本地消耗 · Token ");
-    frame.render_widget(
-        Paragraph::new(token_panel_lines(usage, token_inner)),
-        token_inner,
-    );
+    let lines = if full_lines.len() <= usize::from(token_inner.height) {
+        full_lines
+    } else {
+        token_panel_lines(usage, token_inner)
+    };
+    frame.render_widget(Paragraph::new(lines), token_inner);
 
     let network_now = std::time::Instant::now();
     let (trend_area, network_area, quota_area) = bottom.map_or((None, None, None), |area| {
@@ -482,13 +483,14 @@ fn render_panel_lines(
     if inner.width == 0 || inner.height == 0 {
         return;
     }
+    let line_count = lines.len();
     frame.render_widget(
-        Paragraph::new(lines.clone()).scroll((scroll.min(u16::MAX as usize) as u16, 0)),
+        Paragraph::new(lines).scroll((scroll.min(u16::MAX as usize) as u16, 0)),
         inner,
     );
-    let max = lines.len().saturating_sub(inner.height as usize);
+    let max = line_count.saturating_sub(inner.height as usize);
     if max > 0 {
-        let mut bar = ScrollbarState::new(lines.len())
+        let mut bar = ScrollbarState::new(line_count)
             .position(scroll)
             .viewport_content_length(inner.height as usize);
         frame.render_stateful_widget(

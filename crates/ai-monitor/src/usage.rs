@@ -39,15 +39,16 @@ impl Reader {
         let year_start = local_midnight(now, Period::Year);
         let rolling_24h = now.timestamp_millis() - 24 * 3600 * 1000;
 
-        let all_total = self.total(None)?;
+        let [day_total, week_total, month_total, year_total, all_total] =
+            self.totals([day_start, week_start, month_start, year_start])?;
         Ok(UsageStats {
             models: self.models(rolling_24h)?,
             half_hourly_24h: self.half_hourly_24h(&now)?,
             month_models: self.models_with_limit(month_start, 10)?,
-            day_total: self.total(Some(day_start))?,
-            week_total: self.total(Some(week_start))?,
-            month_total: self.total(Some(month_start))?,
-            year_total: self.total(Some(year_start))?,
+            day_total,
+            week_total,
+            month_total,
+            year_total,
             all_total,
             running_days: self.running_days(now, usage_start)?,
             error: None,
@@ -115,37 +116,32 @@ impl Reader {
             .collect())
     }
 
-    /// Interval totals: tokens and money since `since_ms`, or over the whole
-    /// table when it is `None`.
-    ///
-    /// No join to `model_alias`: the totals count every event, including models
-    /// the ranking filters out, and aliasing is the ranking's business.
-    fn total(&self, since_ms: Option<i64>) -> rusqlite::Result<UsageTotal> {
-        let (clause, parameter) = match since_ms {
-            Some(value) => ("WHERE occurred_at >= ?1", Some(value)),
-            None => ("", None),
-        };
-        let sql = format!(
-            "SELECT SUM(input_total + output_total),
-                    SUM(cost_usd)
-             FROM usage_event
-             {clause}"
-        );
-        let read = |row: &rusqlite::Row<'_>| {
-            // `SUM` over an empty table is NULL, not 0, so both aggregates are
-            // read as an Option.
-            let tokens: Option<i64> = row.get(0)?;
-            let cost: Option<f64> = row.get(1)?;
-            Ok((tokens.unwrap_or(0), cost.unwrap_or(0.0)))
-        };
-        let (tokens, cost) = match parameter {
-            Some(value) => self.connection.query_row(&sql, [value], read)?,
-            None => self.connection.query_row(&sql, [], read)?,
-        };
-        Ok(UsageTotal {
-            tokens: tokens.max(0) as u64,
-            cost,
-        })
+    /// Share one scan across overlapping calendar periods. Every event counts,
+    /// including unpriced events and models omitted from the rankings.
+    fn totals(&self, starts: [i64; 4]) -> rusqlite::Result<[UsageTotal; 5]> {
+        self.connection.query_row(
+            "SELECT
+                SUM(input_total + output_total) FILTER (WHERE occurred_at >= ?1),
+                SUM(cost_usd) FILTER (WHERE occurred_at >= ?1),
+                SUM(input_total + output_total) FILTER (WHERE occurred_at >= ?2),
+                SUM(cost_usd) FILTER (WHERE occurred_at >= ?2),
+                SUM(input_total + output_total) FILTER (WHERE occurred_at >= ?3),
+                SUM(cost_usd) FILTER (WHERE occurred_at >= ?3),
+                SUM(input_total + output_total) FILTER (WHERE occurred_at >= ?4),
+                SUM(cost_usd) FILTER (WHERE occurred_at >= ?4),
+                SUM(input_total + output_total), SUM(cost_usd)
+             FROM usage_event",
+            starts,
+            |row| {
+                let total = |column: usize| -> rusqlite::Result<UsageTotal> {
+                    Ok(UsageTotal {
+                        tokens: row.get::<_, Option<i64>>(column)?.unwrap_or(0).max(0) as u64,
+                        cost: row.get::<_, Option<f64>>(column + 1)?.unwrap_or(0.0),
+                    })
+                };
+                Ok([total(0)?, total(2)?, total(4)?, total(6)?, total(8)?])
+            },
+        )
     }
 
     /// Inclusive number of local calendar days from the first event through today.
@@ -412,14 +408,14 @@ mod tests {
                 [],
             )
             .expect("alias");
-        let total = reader(connection).total(None).expect("total");
+        let total = &reader(connection).totals([0; 4]).expect("totals")[4];
         assert_eq!(total.tokens, 33);
         assert_eq!(total.cost, 0.5);
     }
 
     #[test]
     fn an_empty_table_totals_zero() {
-        let total = reader(seeded()).total(None).expect("total");
+        let total = &reader(seeded()).totals([0; 4]).expect("totals")[4];
         assert_eq!(total.tokens, 0);
         assert_eq!(total.cost, 0.0);
     }
@@ -993,7 +989,7 @@ mod tests {
             Some(1.0),
             day_start - 1,
         );
-        let total = reader(connection).total(Some(day_start)).expect("total");
+        let total = &reader(connection).totals([day_start; 4]).expect("totals")[0];
         assert_eq!(total.tokens, 11, "the pre-midnight event is outside today");
     }
 

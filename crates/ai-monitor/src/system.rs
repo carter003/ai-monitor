@@ -297,8 +297,9 @@ fn top_level_block_devices(path: &str) -> HashSet<String> {
 fn disk_counters(text: &str, devices: &HashSet<String>) -> Option<DeviceCounters> {
     let mut counters = DeviceCounters::new();
     for line in text.lines() {
-        let fields = line.split_whitespace().collect::<Vec<_>>();
-        let Some(name) = fields.get(2).copied() else {
+        let mut fields = line.split_whitespace();
+        let (Some(major), Some(minor), Some(name)) = (fields.next(), fields.next(), fields.next())
+        else {
             continue;
         };
         if !devices.contains(name) {
@@ -306,20 +307,20 @@ fn disk_counters(text: &str, devices: &HashSet<String>) -> Option<DeviceCounters
         }
         // Linux diskstats sectors are defined as 512 bytes for these fields.
         let Some(read) = fields
-            .get(5)
+            .nth(2)
             .and_then(|f| f.parse::<u64>().ok())
             .map(|s| s.saturating_mul(512))
         else {
             continue;
         };
         let Some(write) = fields
-            .get(9)
+            .nth(3)
             .and_then(|f| f.parse::<u64>().ok())
             .map(|s| s.saturating_mul(512))
         else {
             continue;
         };
-        counters.insert(format!("{}:{}:{name}", fields[0], fields[1]), (read, write));
+        counters.insert(format!("{major}:{minor}:{name}"), (read, write));
     }
     (!counters.is_empty()).then_some(counters)
 }
@@ -333,19 +334,15 @@ fn cpu_ticks(text: &str) -> Vec<CpuTicks> {
         .take_while(|line| line.starts_with("cpu"))
         .filter_map(|line| {
             // Guest time is already included in user/nice; do not count it twice.
-            let ticks: Vec<u64> = line
-                .split_whitespace()
-                .skip(1)
-                .take(8)
-                .map(str::parse)
-                .collect::<Result<_, _>>()
-                .ok()?;
-            if ticks.len() < 4 {
-                return None;
+            let mut ticks = [0u64; 8];
+            let mut count = 0;
+            for (slot, field) in ticks.iter_mut().zip(line.split_whitespace().skip(1)) {
+                *slot = field.parse().ok()?;
+                count += 1;
             }
-            Some(CpuTicks {
+            (count >= 4).then(|| CpuTicks {
                 total: ticks.iter().sum(),
-                idle: ticks[3] + ticks.get(4).copied().unwrap_or(0),
+                idle: ticks[3] + ticks[4],
             })
         })
         .collect()

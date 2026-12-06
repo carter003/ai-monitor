@@ -8,6 +8,7 @@ description = "Herdr agent token usage collector (omp/codex/grok/opencode -> sql
 license = "MIT"
 
 [dependencies]
+socket2 = "0.6"
 rusqlite = { version = "0.32.1", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

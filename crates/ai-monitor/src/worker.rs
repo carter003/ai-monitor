@@ -7,7 +7,7 @@ use crate::{
 };
 use std::{
     sync::{
-        Arc,
+        Arc, LazyLock,
         atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver, SyncSender},
     },
@@ -44,9 +44,8 @@ impl Workers {
         let (tx, updates) = mpsc::channel();
         let stop = Arc::new(AtomicBool::new(false));
         let mut senders = vec![];
-        // Client clones share their pools and blocking runtimes. Credentials and
-        // OAuth sessions remain per worker; authentication is request-specific.
-        let http = Http::new();
+        // Initialize one shared connection pool on the first prepared request.
+        let http = Arc::new(LazyLock::new(Http::new));
         let mut child_handles = Vec::new();
         for source in Source::ALL {
             let (trigger, receiver) = mpsc::sync_channel(1);
@@ -56,18 +55,6 @@ impl Workers {
             let stop = stop.clone();
             let http = http.clone();
             let handle = thread::spawn(move || {
-                let http = match http {
-                    Ok(http) => http,
-                    Err(e) => {
-                        let _ = tx.send(Update::Finished(
-                            source,
-                            Err(e),
-                            chrono::Utc::now().timestamp(),
-                            Instant::now() + Duration::from_secs(60),
-                        ));
-                        return;
-                    }
-                };
                 let mut failures = 0u32;
                 let mut session = providers::Session { stop: stop.clone() };
                 loop {
@@ -82,7 +69,12 @@ impl Workers {
                             {
                                 break;
                             }
-                            providers::fetch(source, &input, &http, &config, &mut session)
+                            match LazyLock::force(&http) {
+                                Ok(client) => {
+                                    providers::fetch(source, &input, client, &config, &mut session)
+                                }
+                                Err(error) => Err(error.clone()),
+                            }
                         }
                         Err(error) => Err(error),
                     };
@@ -123,7 +115,7 @@ impl Workers {
                         if remaining.is_zero() {
                             break;
                         }
-                        match receiver.recv_timeout(remaining.min(Duration::from_secs(1))) {
+                        match receiver.recv_timeout(remaining) {
                             Ok(()) if Instant::now() >= not_before => break,
                             Err(mpsc::RecvTimeoutError::Disconnected) => return,
                             _ => (),
@@ -183,20 +175,8 @@ impl Workers {
                     };
                     // Discard refresh requests accumulated during the in-flight query.
                     while usage_rx.try_recv().is_ok() {}
-                    let until = Instant::now() + wait;
-                    loop {
-                        if stop.load(Ordering::Relaxed) {
-                            return;
-                        }
-                        let remaining = until.saturating_duration_since(Instant::now());
-                        if remaining.is_zero() {
-                            break;
-                        }
-                        match usage_rx.recv_timeout(remaining.min(Duration::from_secs(1))) {
-                            Ok(()) => break,
-                            Err(mpsc::RecvTimeoutError::Disconnected) => return,
-                            _ => (),
-                        }
+                    if let Err(mpsc::RecvTimeoutError::Disconnected) = usage_rx.recv_timeout(wait) {
+                        return;
                     }
                 }
             });

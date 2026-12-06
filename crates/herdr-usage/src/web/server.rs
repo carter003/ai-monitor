@@ -17,6 +17,7 @@ use std::{
 /// Dropping this owner stops accepting, cancels active socket I/O and joins workers.
 /// No child process is spawned; process exit (including SIGKILL) closes every socket.
 pub struct Server {
+    listener: Arc<TcpListener>,
     address: SocketAddr,
     stopped: Arc<AtomicBool>,
     active: Vec<Arc<Mutex<Option<TcpStream>>>>,
@@ -32,9 +33,9 @@ impl Server {
         let plans = Arc::new(plans);
         let cloudflare = Arc::new(cloudflare);
         let listener = Arc::new(TcpListener::bind((Ipv4Addr::LOCALHOST, port))?);
-        listener.set_nonblocking(true)?;
         let mut server = Self {
             address: listener.local_addr()?,
+            listener: Arc::clone(&listener),
             stopped: Arc::new(AtomicBool::new(false)),
             active: Vec::new(),
             workers: Vec::new(),
@@ -67,9 +68,7 @@ impl Server {
                                 let _ = handle(stream, &database, &plans, &cloudflare);
                                 active.lock().unwrap_or_else(|e| e.into_inner()).take();
                             }
-                            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                                thread::sleep(Duration::from_millis(25));
-                            }
+                            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
                             Err(_) => break,
                         }
                     }
@@ -86,6 +85,8 @@ impl Server {
 impl Drop for Server {
     fn drop(&mut self) {
         self.stopped.store(true, Ordering::Release);
+        // On Linux, shutdown wakes every worker blocked in accept.
+        let _ = socket2::SockRef::from(&*self.listener).shutdown(Shutdown::Both);
         for active in &self.active {
             if let Some(socket) = active.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
                 let _ = socket.shutdown(Shutdown::Both);

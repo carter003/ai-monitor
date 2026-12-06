@@ -22,8 +22,7 @@ use std::{
 /// How often the hangup watchdog probes the terminal. One `TIOCGWINSZ` per
 /// second costs nothing; the interval bounds how long a dead terminal keeps
 /// the process alive (see `watch_terminal`).
-const HANGUP_PROBE_SLICE: Duration = Duration::from_millis(50);
-const HANGUP_PROBE_SLICES: usize = 20;
+const HANGUP_PROBE_INTERVAL: Duration = Duration::from_secs(1);
 
 static SHUTDOWN: AtomicBool = AtomicBool::new(false);
 
@@ -105,12 +104,7 @@ fn watch_terminal() -> thread::JoinHandle<()> {
             if FINISHED.load(Ordering::Relaxed) {
                 return;
             }
-            for _ in 0..HANGUP_PROBE_SLICES {
-                if FINISHED.load(Ordering::Relaxed) {
-                    return;
-                }
-                thread::sleep(HANGUP_PROBE_SLICE);
-            }
+            thread::park_timeout(HANGUP_PROBE_INTERVAL);
         }
     })
 }
@@ -193,27 +187,32 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     execute!(
         io::stdout(),
         EnterAlternateScreen,
+        terminal::Clear(terminal::ClearType::All),
+        crossterm::cursor::MoveTo(0, 0),
         crossterm::event::EnableMouseCapture
     )?;
     let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
-    terminal.clear()?;
     let refresh = config.refresh;
     let mut network =
         ai_monitor::network::NetworkState::new(config.network_enabled, config.network_interval);
     let remote_options = config.remote.clone();
-    let workers = Workers::start(config);
     let mut states: Vec<_> = Source::ALL
         .into_iter()
         .map(|source| SourceState::new(source, refresh))
         .collect();
-    // Held for the whole session: dropping the handle ends the SSH stream.
-    let remote_handle = remote_options.clone().map(ai_monitor::remote::spawn);
     let mut remote = RemoteView::new(
         remote_options
             .as_ref()
             .map_or_else(String::new, |options| options.label.clone()),
         remote_options.is_some(),
     );
+    // Start the database, quota and SSH workers after the first frame is visible.
+    let background = std::cell::LazyCell::new(|| {
+        (
+            Workers::start(config),
+            remote_options.map(ai_monitor::remote::spawn),
+        )
+    });
     let mut sampler = SystemSampler::new();
     sampler.sample();
     let mut usage = UsageStats::default();
@@ -224,34 +223,6 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut tick = Instant::now();
     let mut dirty = true;
     while !SHUTDOWN.load(Ordering::Relaxed) {
-        for update in workers.updates.try_iter() {
-            match update {
-                Update::Started(source, identity) => {
-                    if let Some(state) = states.iter_mut().find(|s| s.source == source) {
-                        state.begin(identity);
-                    }
-                }
-                Update::Finished(source, result, at, next) => {
-                    if let Some(state) = states.iter_mut().find(|s| s.source == source) {
-                        state.finish(result, at, next);
-                    }
-                }
-                Update::Network(update) => network.apply(update),
-                Update::Usage(stats) => usage = *stats,
-            }
-            dirty = true;
-        }
-        if let Some(handle) = &remote_handle
-            && let Some(latest) = handle.updates.try_take()
-        {
-            remote = latest;
-            dirty = true;
-        }
-        if tick.elapsed() >= Duration::from_secs(1) {
-            sampler.sample();
-            tick = Instant::now();
-            dirty = true;
-        }
         if dirty {
             terminal.draw(|f| {
                 ui::draw(
@@ -267,6 +238,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             })?;
             dirty = false;
         }
+        let (workers, remote_handle) = &*background;
         // After a hangup, crossterm can surface EIO from its poll/read path.
         // Treat every poll error as a terminal teardown signal: the UI cannot
         // recover input once the pty is gone, and retrying would busy-loop.
@@ -283,12 +255,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                         KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                             break;
                         }
-                        KeyCode::Char('r') => apply(&mut view, &workers, ui::FooterAction::Refresh),
+                        KeyCode::Char('r') => apply(&mut view, workers, ui::FooterAction::Refresh),
                         KeyCode::Up | KeyCode::Char('k') => {
-                            apply(&mut view, &workers, ui::FooterAction::ScrollUp)
+                            apply(&mut view, workers, ui::FooterAction::ScrollUp)
                         }
                         KeyCode::Down | KeyCode::Char('j') => {
-                            apply(&mut view, &workers, ui::FooterAction::ScrollDown)
+                            apply(&mut view, workers, ui::FooterAction::ScrollDown)
                         }
                         KeyCode::PageUp => {
                             view.scroll = view.scroll.saturating_sub(view.page_size.max(1))
@@ -334,7 +306,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                         _ => None,
                     };
                     if let Some(action) = action {
-                        apply(&mut view, &workers, action);
+                        apply(&mut view, workers, action);
                         dirty = true;
                     }
                 }
@@ -342,11 +314,40 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 _ => (),
             }
         }
+        for update in workers.updates.try_iter() {
+            match update {
+                Update::Started(source, identity) => {
+                    if let Some(state) = states.iter_mut().find(|s| s.source == source) {
+                        state.begin(identity);
+                    }
+                }
+                Update::Finished(source, result, at, next) => {
+                    if let Some(state) = states.iter_mut().find(|s| s.source == source) {
+                        state.finish(result, at, next);
+                    }
+                }
+                Update::Network(update) => network.apply(update),
+                Update::Usage(stats) => usage = *stats,
+            }
+            dirty = true;
+        }
+        if let Some(handle) = remote_handle
+            && let Some(latest) = handle.updates.try_take()
+        {
+            remote = latest;
+            dirty = true;
+        }
+        if tick.elapsed() >= Duration::from_secs(1) {
+            sampler.sample();
+            tick = Instant::now();
+            dirty = true;
+        }
     }
     // Let the watchdog stop before tearing down the terminal it probes. Only
     // `FINISHED` retires it: a `SHUTDOWN` set by a signal must leave the probe
     // armed, since that signal is also how a pty hangup announces itself.
     FINISHED.store(true, Ordering::Relaxed);
+    hangup_watch.thread().unpark();
     let _ = hangup_watch.join();
     Ok(())
 }

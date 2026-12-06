@@ -88,6 +88,9 @@ pub fn insert_events(
     events: &[(ParsedEvent, Priced)],
     now_ms: i64,
 ) -> rusqlite::Result<usize> {
+    if events.is_empty() {
+        return Ok(0);
+    }
     let transaction = connection.transaction()?;
     let mut inserted = 0usize;
     let mut newly_unresolved: Vec<&ParsedEvent> = vec![];
@@ -187,7 +190,8 @@ pub fn offset(connection: &Connection, kind: &str) -> rusqlite::Result<Option<St
 pub fn save_offset(connection: &Connection, kind: &str, cursor: &str) -> rusqlite::Result<()> {
     connection.execute(
         "INSERT INTO collect_offset(kind, cursor) VALUES (?1, ?2)
-         ON CONFLICT(kind) DO UPDATE SET cursor = excluded.cursor",
+         ON CONFLICT(kind) DO UPDATE SET cursor = excluded.cursor
+         WHERE collect_offset.cursor IS NOT excluded.cursor",
         rusqlite::params![kind, cursor],
     )?;
     Ok(())
@@ -285,11 +289,7 @@ pub fn rollup_closed_hours(connection: &mut Connection, now_ms: i64) -> rusqlite
         )?;
     }
 
-    tx.execute(
-        "INSERT INTO collect_offset(kind, cursor) VALUES (?1, ?2)
-         ON CONFLICT(kind) DO UPDATE SET cursor = excluded.cursor",
-        rusqlite::params![HOURLY_ROLLUP_KIND, current_hour_start_ms.to_string()],
-    )?;
+    save_offset(&tx, HOURLY_ROLLUP_KIND, &current_hour_start_ms.to_string())?;
 
     tx.commit()?;
     Ok(distinct_hours)
