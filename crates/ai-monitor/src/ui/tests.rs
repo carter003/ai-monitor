@@ -497,7 +497,7 @@ fn the_ai_column_splits_a_trend_over_a_bottom_aligned_route_grid() {
     assert_eq!(trend.height + routes.height, bottom.height);
     assert_eq!(trend.bottom(), routes.y);
     assert!(trend.height > routes.height, "{trend:?} {routes:?}");
-    assert_eq!(routes.width, 53, "{routes:?}");
+    assert_eq!(routes.width, 54, "{routes:?}");
     assert_eq!(quota.width, 22, "{quota:?}");
 
     let mut terminal = Terminal::new(TestBackend::new(120, 48)).unwrap();
@@ -578,7 +578,12 @@ fn the_full_day_keeps_48_columns_before_quotas_give_up_width() {
         let rects = bottom_rects(bottom, &usage, &network, Instant::now());
         let trend = rects.trend.expect("trend panel");
         let quota = rects.quota.expect("quota panel");
-        assert!(trend.width >= 53, "{width}: {trend:?}");
+        assert!(trend.width >= 54, "{width}: {trend:?}");
+        assert_eq!(
+            quota.x,
+            trend.right(),
+            "adjacent frames reclaim the gutter: {width}"
+        );
         assert_eq!(quota.width, quota_width, "{width}: {quota:?}");
         assert_eq!(quota.bottom(), bottom.bottom(), "{width}");
 
@@ -630,6 +635,19 @@ fn the_full_day_keeps_48_columns_before_quotas_give_up_width() {
         assert_eq!(labels[4] - labels[0], 48, "{width}: {text}");
         assert!(
             labels.windows(2).all(|pair| pair[1] - pair[0] == 12),
+            "{width}: {text}"
+        );
+        let axis_y = trend.bottom() - 3;
+        let y_axis = (trend.x + 1..trend.right() - 1)
+            .find(|&x| buffer[(x, axis_y)].symbol() == "└")
+            .expect("independent Y-axis");
+        assert_eq!(data[0], y_axis + 1, "{width}: {text}");
+        let hourly_ticks: Vec<_> = (trend.x + 1..trend.right() - 1)
+            .filter(|&x| buffer[(x, axis_y)].symbol() == "┬")
+            .collect();
+        assert_eq!(hourly_ticks.len(), 25, "{width}: {text}");
+        assert!(
+            hourly_ticks.windows(2).all(|pair| pair[1] - pair[0] == 2),
             "{width}: {text}"
         );
         for index in 0..4 {
