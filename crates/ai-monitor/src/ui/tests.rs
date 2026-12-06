@@ -1,8 +1,9 @@
 use super::*;
 use crate::{
-    model::{Card, FetchError, HourUsage, Meter, ModelUsage, Source, UsageTotal},
+    model::{Card, FetchError, HalfHourUsage, Meter, ModelUsage, Source, UsageTotal},
     remote::{RemoteStatus, RemoteView},
 };
+use chrono::TimeZone;
 use ratatui::{Terminal, backend::TestBackend, buffer::Buffer};
 use std::time::{Duration, Instant};
 fn draw(
@@ -85,13 +86,26 @@ fn sample_usage() -> UsageStats {
                 cost: Some(3.5),
             })
             .collect(),
-        hourly_24h: (0..24)
-            .map(|index| HourUsage {
-                hour: index,
-                tokens: if index == 12 {
+        half_hourly_24h: (0..48)
+            .map(|index| HalfHourUsage {
+                start_ms: chrono::Local
+                    .with_ymd_and_hms(
+                        2026,
+                        12,
+                        6,
+                        u32::from(index / 2),
+                        u32::from(index % 2 * 30),
+                        0,
+                    )
+                    .single()
+                    .unwrap()
+                    .timestamp_millis(),
+                hour: index / 2,
+                minute: index % 2 * 30,
+                tokens: if index == 24 {
                     96_000_000
                 } else {
-                    1_000_000u64 + u64::from(index) * 500_000
+                    1_000_000u64 + u64::from(index) * 250_000
                 },
             })
             .collect(),
@@ -349,7 +363,7 @@ fn a_missing_database_says_so_instead_of_showing_zeros() {
 }
 
 #[test]
-fn fallback_hourly_trend_stays_within_the_viewport() {
+fn fallback_half_hour_trend_stays_within_the_viewport() {
     let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
     let mut view = View::default();
     terminal
@@ -483,8 +497,8 @@ fn the_ai_column_splits_a_trend_over_a_bottom_aligned_route_grid() {
     assert_eq!(trend.height + routes.height, bottom.height);
     assert_eq!(trend.bottom(), routes.y);
     assert!(trend.height > routes.height, "{trend:?} {routes:?}");
-    assert_eq!(routes.width, 49, "{routes:?}");
-    assert_eq!(quota.width, 26, "{quota:?}");
+    assert_eq!(routes.width, 53, "{routes:?}");
+    assert_eq!(quota.width, 22, "{quota:?}");
 
     let mut terminal = Terminal::new(TestBackend::new(120, 48)).unwrap();
     let mut view = View::default();
@@ -503,7 +517,7 @@ fn the_ai_column_splits_a_trend_over_a_bottom_aligned_route_grid() {
         })
         .unwrap();
     let text = buffer_text(terminal.backend().buffer());
-    assert_eq!(text.matches("Token 趋势 · 最近24小时").count(), 1, "{text}");
+    assert_eq!(text.matches("Token 趋势 · 半小时").count(), 1, "{text}");
     // The 24H model table is restored inside the token panel.
     assert_eq!(text.matches("模型用量 · 最近24小时").count(), 1, "{text}");
     let buffer = terminal.backend().buffer();
@@ -543,6 +557,85 @@ fn the_ai_column_splits_a_trend_over_a_bottom_aligned_route_grid() {
     assert!(route_text.contains('┼'), "{route_text}");
     assert!(route_text.contains('│'), "{route_text}");
     assert!(!area_text(quota).contains('━'), "{text}");
+}
+
+#[test]
+fn the_full_day_keeps_48_columns_before_quotas_give_up_width() {
+    let mut usage = sample_usage();
+    for half_hour in &mut usage.half_hourly_24h {
+        half_hour.tokens = 113_800_000;
+    }
+    let network = network_fixture();
+    for (width, quota_width) in [(114, 19), (115, 19), (120, 22), (124, 26), (160, 26)] {
+        let right = Rect::new(sidebar_width(width), 0, width - sidebar_width(width), 47);
+        let needed = token_panel_lines(
+            &usage,
+            Rect::new(right.x + 1, right.y + 1, right.width - 2, u16::MAX),
+        )
+        .len() as u16;
+        let (_, bottom) = right_rects(right, needed);
+        let bottom = bottom.expect("lower region");
+        let rects = bottom_rects(bottom, &usage, &network, Instant::now());
+        let trend = rects.trend.expect("trend panel");
+        let quota = rects.quota.expect("quota panel");
+        assert!(trend.width >= 53, "{width}: {trend:?}");
+        assert_eq!(quota.width, quota_width, "{width}: {quota:?}");
+        assert_eq!(quota.bottom(), bottom.bottom(), "{width}");
+
+        let mut terminal = Terminal::new(TestBackend::new(width, 48)).unwrap();
+        let mut view = View::default();
+        terminal
+            .draw(|frame| {
+                super::draw(
+                    frame,
+                    &SystemStats::default(),
+                    &[],
+                    &usage,
+                    &network,
+                    &remote_fixture(),
+                    &mut view,
+                    100,
+                )
+            })
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        let text = buffer_text(buffer);
+        assert!(
+            text.contains("X10M") && text.contains("峰值 113.8M"),
+            "{text}"
+        );
+        let data: Vec<_> = (trend.x + 1..trend.right() - 1)
+            .filter(|&x| {
+                let cell = &buffer[(x, trend.bottom() - 4)];
+                cell.fg == CYAN && cell.symbol() == "│"
+            })
+            .collect();
+        assert_eq!(data.len(), 48, "{width}: {text}");
+        assert!(
+            data.windows(2).all(|pair| pair[1] - pair[0] == 1),
+            "{width}: {text}"
+        );
+        let labels: Vec<_> = ["00", "06", "12", "18", "24"]
+            .into_iter()
+            .map(|label| {
+                (trend.x + 1..trend.right() - 2)
+                    .find(|&x| {
+                        let row = trend.bottom() - 2;
+                        buffer[(x, row)].symbol() == &label[..1]
+                            && buffer[(x + 1, row)].symbol() == &label[1..]
+                    })
+                    .unwrap_or_else(|| panic!("{width}: missing {label}: {text}"))
+            })
+            .collect();
+        assert_eq!(labels[4] - labels[0], 48, "{width}: {text}");
+        assert!(
+            labels.windows(2).all(|pair| pair[1] - pair[0] == 12),
+            "{width}: {text}"
+        );
+        for index in 0..4 {
+            assert_eq!(data[index * 12], labels[index] + 1, "{width}: {text}");
+        }
+    }
 }
 
 #[test]

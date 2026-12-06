@@ -174,7 +174,62 @@ fn a_narrow_pane_hides_bars_without_dropping_data_or_adding_rows() {
 }
 
 #[test]
-fn tiny_panes_stack_complete_values_and_reset_times() {
+fn compact_sidebar_uses_one_row_per_meter_without_rounding() {
+    let mut states = fixtures();
+    states[1].cards[0].meters[0].remaining = Some(100.0);
+    states[1].cards[0].meters[0].decimals = 1;
+    for width in 17..=19 {
+        let rows = lines(&states, width, NOW);
+        assert_eq!(rows.len(), lines(&states, 46, NOW).len());
+        for meter in states.iter().flat_map(|s| &s.cards).flat_map(|c| &c.meters) {
+            let value = percent(meter.remaining.unwrap(), meter.decimals);
+            let reset = reset_text(meter, NOW);
+            assert!(
+                rows.iter().any(|row| {
+                    let row = row.to_string();
+                    row.contains(&value) && row.contains(&reset)
+                }),
+                "width={width}: missing {value} / {reset}: {}",
+                text(&rows)
+            );
+        }
+        let rendered = buffer_text(&render(&states, width + 2, 16, 0));
+        for expected in ["100.0%", "25d 23h", "$39.83 USD", "距重置"] {
+            assert!(rendered.contains(expected), "width={width}: {rendered}");
+        }
+    }
+    // Two decimal places need one additional column, not a rounded value.
+    states[1].cards[0].meters[0].decimals = 2;
+    let rows = lines(&states, 18, NOW);
+    assert_eq!(rows.len(), lines(&states, 46, NOW).len());
+    assert!(text(&rows).contains("100.00%"));
+    assert!(rows.iter().all(|row| row.width() <= 18));
+}
+
+#[test]
+fn only_the_meter_that_cannot_fit_stacks_its_complete_countdown() {
+    let mut states = fixtures();
+    let long = &mut states[1].cards[0].meters[0];
+    long.remaining = Some(100.0);
+    long.decimals = 2;
+    long.resets_at = Some(NOW + 123456 * 86400);
+    let rows = lines(&states, 17, NOW);
+    assert_eq!(rows.len(), lines(&states, 46, NOW).len() + 1);
+    let rendered = text(&rows);
+    assert!(rendered.contains("100.00%"), "{rendered}");
+    assert!(rendered.contains("123456d 00h"), "{rendered}");
+    assert!(rows.iter().all(|row| row.width() <= 17));
+    assert!(
+        rows.iter().any(|row| {
+            let row = row.to_string();
+            row.contains("64%") && row.contains("25d 23h")
+        }),
+        "ordinary meter was unnecessarily stacked: {rendered}"
+    );
+}
+
+#[test]
+fn small_panes_keep_complete_values_and_reset_times() {
     let states = vec![state(
         Source::Go,
         vec![card(
@@ -236,7 +291,7 @@ fn balance_keeps_usd_cents_and_right_alignment() {
             ..Card::empty("OpenRouter")
         }],
     )];
-    for width in [30, 46] {
+    for width in [17, 18, 19, 30, 46] {
         let rows = lines(&states, width, NOW);
         assert!(rows[1].to_string().trim_end().ends_with("$39.83 USD"));
         assert_eq!(rows[1].width(), width as usize);
