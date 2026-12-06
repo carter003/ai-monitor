@@ -30,20 +30,31 @@ struct Columns {
 
 impl Columns {
     fn new(width: u16, states: &[SourceState], now: i64) -> Self {
-        let margin = usize::from(width >= 3);
+        // Keep the wider table unchanged; a compact sidebar spends all of its
+        // columns on the actual fields before moving any meter to two rows.
+        let compact = width < 24;
+        let margin = usize::from(!compact);
         let width = (width as usize).saturating_sub(2 * margin);
         let meters = || states.iter().flat_map(|s| &s.cards).flat_map(|c| &c.meters);
         let label = meters()
             .map(|m| columns(&m.label))
             .max()
             .unwrap_or(0)
-            .clamp(4, 8);
-        let value = 7; // Includes 100.00%; never drop official decimal places.
+            .clamp(if compact { 2 } else { 4 }, 8);
+        let value = if compact {
+            meters()
+                .map(|m| columns(&remaining_text(m)))
+                .max()
+                .unwrap_or(0)
+                .max(columns("剩余"))
+        } else {
+            7 // Includes 100.00%; never drop official decimal places.
+        };
         let reset = meters()
             .map(|m| columns(&reset_text(m, now)))
             .max()
             .unwrap_or(0)
-            .max(7);
+            .max(if compact { columns("距重置") } else { 7 });
         let stacked = width < label + value + reset + 2;
         let room = width.saturating_sub(label + value + reset + 3);
         let bar = if width >= 34 && room >= 8 { room } else { 0 };
@@ -125,6 +136,14 @@ fn reset_text(meter: &Meter, now: i64) -> String {
     }
 }
 
+fn remaining_text(meter: &Meter) -> String {
+    meter
+        .remaining
+        .filter(|v| v.is_finite())
+        .map(|v| percent(v, meter.decimals))
+        .unwrap_or_else(|| "—".into())
+}
+
 pub(super) fn panel(frame: &mut Frame, area: Rect, states: &[SourceState], now: i64) -> Rect {
     let title = " AI 额度 · 剩余 ";
     let count = format!(
@@ -152,7 +171,12 @@ pub(super) fn panel(frame: &mut Frame, area: Rect, states: &[SourceState], now: 
             Alignment::Center,
             Style::default().fg(MUTED),
         )];
-        let heading = cols.row("周期", "剩余", bar, "距重置", Style::default().fg(MUTED));
+        let period = if cols.label < columns("周期") {
+            "期"
+        } else {
+            "周期"
+        };
+        let heading = cols.row(period, "剩余", bar, "距重置", Style::default().fg(MUTED));
         frame.render_widget(
             Paragraph::new(heading),
             Rect::new(inner.x, inner.y, inner.width, 1),
@@ -250,9 +274,7 @@ fn heading(
 
 fn meter_lines(meter: &Meter, cols: Columns, now: i64, is_stale: bool) -> Vec<Line<'static>> {
     let remaining = meter.remaining.filter(|v| v.is_finite());
-    let value = remaining
-        .map(|v| percent(v, meter.decimals))
-        .unwrap_or_else(|| "—".into());
+    let value = remaining_text(meter);
     let reset = reset_text(meter, now);
     let color = if is_stale || meter.expired(now) {
         MUTED
@@ -262,9 +284,27 @@ fn meter_lines(meter: &Meter, cols: Columns, now: i64, is_stale: bool) -> Vec<Li
     let value_style = Style::default().fg(color).add_modifier(Modifier::BOLD);
     let muted = Style::default().fg(MUTED);
     if cols.stacked {
+        // A single long countdown or more precise percentage must not force
+        // all the other meters to spend a second row.
+        let compact = Columns {
+            label: columns(&meter.label).min(8),
+            value: columns(&value),
+            reset: columns(&reset),
+            bar: 0,
+            stacked: false,
+            ..cols
+        };
+        if compact.label + compact.value + compact.reset + 2 <= cols.width {
+            return vec![compact.row(&meter.label, &value, Vec::new(), &reset, value_style)];
+        }
         // At the smallest supported terminal sizes, a reset gets its own row
         // rather than being clipped or allowed to overwrite the percentage.
-        let value_width = columns(&value).min(cols.width);
+        let value = if columns(&value) <= cols.width {
+            value.as_str()
+        } else {
+            "…"
+        };
+        let value_width = columns(value).min(cols.width);
         let mut rows = Vec::new();
         if cols.width > columns(&meter.label) + value_width {
             rows.push(cols.line(vec![
@@ -274,16 +314,11 @@ fn meter_lines(meter: &Meter, cols: Columns, now: i64, is_stale: bool) -> Vec<Li
                     Alignment::Left,
                     muted,
                 ),
-                cell(&value, value_width, Alignment::Right, value_style),
+                cell(value, value_width, Alignment::Right, value_style),
             ]));
         } else {
             rows.push(cols.line(vec![cell(&meter.label, cols.width, Alignment::Left, muted)]));
-            rows.push(cols.line(vec![cell(
-                &value,
-                cols.width,
-                Alignment::Right,
-                value_style,
-            )]));
+            rows.push(cols.line(vec![cell(value, cols.width, Alignment::Right, value_style)]));
         }
         let reset = if columns(&reset) <= cols.width {
             reset

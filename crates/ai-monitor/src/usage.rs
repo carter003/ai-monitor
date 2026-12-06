@@ -8,13 +8,12 @@
 //! A missing file is not an error to panic on: `SQLITE_OPEN_READ_ONLY` returns
 //! `Err` and the caller degrades to the "not connected" state.
 
-use crate::model::{HourUsage, ModelUsage, UsageStats, UsageTotal};
+use crate::model::{HalfHourUsage, ModelUsage, UsageStats, UsageTotal};
 use chrono::{Datelike, Duration as ChronoDuration, Local, NaiveDate, TimeZone, Timelike};
-use rusqlite::{Connection, OpenFlags, OptionalExtension};
-use std::{
-    collections::{HashMap, HashSet},
-    path::Path,
-};
+use rusqlite::{Connection, OpenFlags};
+use std::path::Path;
+
+const HALF_HOUR_MS: i64 = 1_800_000;
 
 /// Everything the token page needs, read in one pass.
 pub struct Reader {
@@ -41,14 +40,9 @@ impl Reader {
         let rolling_24h = now.timestamp_millis() - 24 * 3600 * 1000;
 
         let all_total = self.total(None)?;
-        let hourly_24h = match self.hourly_24h(&now) {
-            Ok(hours) => hours,
-            Err(error) if is_missing_table(&error) => Vec::new(),
-            Err(error) => return Err(error),
-        };
         Ok(UsageStats {
             models: self.models(rolling_24h)?,
-            hourly_24h,
+            half_hourly_24h: self.half_hourly_24h(&now)?,
             month_models: self.models_with_limit(month_start, 10)?,
             day_total: self.total(Some(day_start))?,
             week_total: self.total(Some(week_start))?,
@@ -60,168 +54,65 @@ impl Reader {
         })
     }
 
-    /// Rolling 24 local hours: closed hours come from the collector's hourly
-    /// rollup, the in-progress hour from the raw events. Hours the rollup has
-    /// not archived yet, and windows that contain a repeated local hour
-    /// (DST fall-back), are filled from elapsed-hour event buckets. A database
-    /// from before `usage_hourly` existed still loads; the trend then uses
-    /// events only.
-    fn hourly_24h(&self, now: &chrono::DateTime<Local>) -> rusqlite::Result<Vec<HourUsage>> {
-        let current = hour_start(*now);
-        let slots: Vec<_> = (0..24i64)
-            .map(|back| current - ChronoDuration::hours(23 - back))
+    /// The latest 48 real half-hours, including the current partial bucket.
+    /// Read raw events because `usage_hourly` cannot recover their half-hour
+    /// distribution. The collector's hourly rollup retains these events.
+    /// Elapsed-time buckets keep repeated DST clock times distinct and skip
+    /// nonexistent local times without inventing or splitting hourly totals.
+    fn half_hourly_24h(
+        &self,
+        now: &chrono::DateTime<Local>,
+    ) -> rusqlite::Result<Vec<HalfHourUsage>> {
+        let current = half_hour_start(*now);
+        let slots: Vec<_> = (0..48i64)
+            .map(|index| current - ChronoDuration::minutes((47 - index) * 30))
             .collect();
-        self.hourly_for_slots(&slots, now)
+        self.half_hourly_for_slots(&slots, now.timestamp_millis())
     }
 
-    fn hourly_for_slots(
+    fn half_hourly_for_slots<Tz: TimeZone>(
         &self,
-        slots: &[chrono::DateTime<Local>],
-        now: &chrono::DateTime<Local>,
-    ) -> rusqlite::Result<Vec<HourUsage>> {
+        slots: &[chrono::DateTime<Tz>],
+        now_ms: i64,
+    ) -> rusqlite::Result<Vec<HalfHourUsage>> {
         let Some(first) = slots.first() else {
-            return Ok(Vec::new());
-        };
-        let Some(last) = slots.last() else {
             return Ok(Vec::new());
         };
         let origin_ms = first.timestamp_millis();
-        let now_ms = now.timestamp_millis();
-        let use_events = !self.table_exists("usage_hourly")? || repeated_local_hours(slots);
-        let live_from_ms = if use_events {
-            origin_ms
-        } else {
-            self.hourly_watermark_ms()?
-                .clamp(origin_ms, last.timestamp_millis())
-        };
-        let live = self.elapsed_hour_tokens(
-            origin_ms,
-            live_from_ms,
-            now_ms.saturating_add(1),
-            slots.len(),
-        )?;
-        let archived = if use_events || live_from_ms <= origin_ms {
-            HashMap::new()
-        } else {
-            self.hourly_archive(slots)?
-        };
-        Ok(slots
-            .iter()
-            .enumerate()
-            .map(|(index, at)| {
-                let tokens = if at.timestamp_millis() >= live_from_ms {
-                    live[index]
-                } else {
-                    archived
-                        .get(&(at.format("%Y-%m-%d").to_string(), at.hour() as u8))
-                        .copied()
-                        .unwrap_or(0)
-                };
-                HourUsage {
-                    hour: at.hour() as u8,
-                    tokens,
-                }
-            })
-            .collect())
-    }
-
-    fn table_exists(&self, name: &str) -> rusqlite::Result<bool> {
-        self.connection
-            .query_row(
-                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1",
-                [name],
-                |_| Ok(()),
-            )
-            .optional()
-            .map(|row| row.is_some())
-    }
-
-    fn hourly_watermark_ms(&self) -> rusqlite::Result<i64> {
-        if !self.table_exists("collect_offset")? {
-            return Ok(0);
-        }
-        let cursor: Option<String> = self
-            .connection
-            .query_row(
-                "SELECT cursor FROM collect_offset WHERE kind = ?1",
-                [herdr_usage::db::HOURLY_ROLLUP_KIND],
-                |row| row.get(0),
-            )
-            .optional()?;
-        Ok(cursor.and_then(|value| value.parse().ok()).unwrap_or(0))
-    }
-
-    fn hourly_archive(
-        &self,
-        slots: &[chrono::DateTime<Local>],
-    ) -> rusqlite::Result<HashMap<(String, u8), u64>> {
-        let Some(first) = slots.first() else {
-            return Ok(HashMap::new());
-        };
-        let Some(last) = slots.last() else {
-            return Ok(HashMap::new());
-        };
+        let mut buckets = vec![0u64; slots.len()];
         let mut statement = self.connection.prepare(
-            "SELECT day, hour, tokens FROM usage_hourly
-             WHERE model = ''
-               AND day >= ?1 AND day <= ?2
-               AND (day > ?1 OR hour >= ?3)
-               AND (day < ?2 OR hour <= ?4)",
-        )?;
-        let rows = statement.query_map(
-            rusqlite::params![
-                first.format("%Y-%m-%d").to_string(),
-                last.format("%Y-%m-%d").to_string(),
-                i64::from(first.hour()),
-                i64::from(last.hour())
-            ],
-            |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, u8>(1)?,
-                    row.get::<_, i64>(2)?,
-                ))
-            },
-        )?;
-        let mut archived = HashMap::new();
-        for row in rows {
-            let (day, hour, tokens) = row?;
-            archived.insert((day, hour), tokens.max(0) as u64);
-        }
-        Ok(archived)
-    }
-
-    fn elapsed_hour_tokens(
-        &self,
-        origin_ms: i64,
-        from_ms: i64,
-        end_ms: i64,
-        slots: usize,
-    ) -> rusqlite::Result<Vec<u64>> {
-        let mut buckets = vec![0u64; slots];
-        if slots == 0 || end_ms <= from_ms {
-            return Ok(buckets);
-        }
-        let mut statement = self.connection.prepare(
-            "SELECT occurred_at, input_total + output_total
+            "SELECT occurred_at, input_total, output_total
              FROM usage_event
              WHERE occurred_at >= ?1 AND occurred_at < ?2",
         )?;
-        let rows = statement.query_map([from_ms, end_ms], |row| {
-            Ok((row.get::<_, i64>(0)?, row.get::<_, Option<i64>>(1)?))
+        let rows = statement.query_map([origin_ms, now_ms.saturating_add(1)], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, i64>(2)?,
+            ))
         })?;
         for row in rows {
-            let (at, tokens) = row?;
-            let delta = at - origin_ms;
-            if delta < 0 {
-                continue;
-            }
-            let index = (delta / 3_600_000) as usize;
-            if index < slots {
-                buckets[index] = buckets[index].saturating_add(tokens.unwrap_or(0).max(0) as u64);
+            let (at, input, output) = row?;
+            let index = (at.saturating_sub(origin_ms) / HALF_HOUR_MS) as usize;
+            if let Some(bucket) = buckets.get_mut(index) {
+                // Count gross input/output exactly once. Reading the fields
+                // separately also avoids SQLite promoting their sum to REAL.
+                *bucket = bucket
+                    .saturating_add(input.max(0) as u64)
+                    .saturating_add(output.max(0) as u64);
             }
         }
-        Ok(buckets)
+        Ok(slots
+            .iter()
+            .zip(buckets)
+            .map(|(at, tokens)| HalfHourUsage {
+                start_ms: at.timestamp_millis(),
+                hour: at.hour() as u8,
+                minute: at.minute() as u8,
+                tokens,
+            })
+            .collect())
     }
 
     /// Interval totals: tokens and money since `since_ms`, or over the whole
@@ -374,25 +265,14 @@ fn local_midnight(now: chrono::DateTime<Local>, period: Period) -> i64 {
         })
 }
 
-fn hour_start(now: chrono::DateTime<Local>) -> chrono::DateTime<Local> {
-    now.with_minute(0)
-        .and_then(|at| at.with_second(0))
-        .and_then(|at| at.with_nanosecond(0))
-        .unwrap_or(now)
-}
-
-fn repeated_local_hours(slots: &[chrono::DateTime<Local>]) -> bool {
-    let mut seen = HashSet::with_capacity(slots.len());
-    slots
-        .iter()
-        .any(|at| !seen.insert((at.date_naive(), at.hour())))
-}
-
-fn is_missing_table(error: &rusqlite::Error) -> bool {
-    match error {
-        rusqlite::Error::SqliteFailure(_, Some(message)) => message.contains("no such table"),
-        _ => false,
-    }
+/// Round down by elapsed time instead of re-resolving a local wall clock.
+/// `with_minute` can become ambiguous during DST fall-back and would lose
+/// which occurrence of that clock time contains the current event.
+fn half_hour_start<Tz: TimeZone>(now: chrono::DateTime<Tz>) -> chrono::DateTime<Tz> {
+    let elapsed = ChronoDuration::minutes(i64::from(now.minute() % 30))
+        + ChronoDuration::seconds(i64::from(now.second()))
+        + ChronoDuration::nanoseconds(i64::from(now.nanosecond()));
+    now - elapsed
 }
 
 #[cfg(test)]
@@ -545,163 +425,325 @@ mod tests {
     }
 
     #[test]
-    fn rolling_24h_hours_fill_gaps_and_use_live_events_for_the_current_hour() {
+    fn half_hours_use_real_event_times_even_when_the_hour_has_been_archived() {
         let connection = seeded();
         let now = Local
             .with_ymd_and_hms(2026, 12, 6, 14, 37, 0)
             .single()
             .expect("now");
-        let current = hour_start(now);
-        let two_hours_ago = current - ChronoDuration::hours(2);
-        archive_hour(&connection, two_hours_ago, 1234);
+        let current = half_hour_start(now);
+        let closed_hour = current - ChronoDuration::minutes(90);
+        let middle = closed_hour + ChronoDuration::minutes(30);
+        archive_hour(&connection, closed_hour, 9999);
+        set_watermark(
+            &connection,
+            (current - ChronoDuration::minutes(30)).timestamp_millis(),
+        );
+        connection
+            .execute(
+                "INSERT INTO model_alias VALUES ('free', NULL, 1, 'ignore', NULL)",
+                [],
+            )
+            .expect("ignored model");
+        // Unequal halves of the closed hour must remain 25 and 75, not half
+        // of either the raw hour's total or its deliberately wrong archive.
+        // Cache hits belong to gross input already; unpriced/ignored events
+        // count just like priced events in the overall usage trend.
         insert(
             &connection,
             "omp",
-            "now",
+            "before",
             "m",
-            60,
-            0,
-            40,
+            20,
+            15,
+            5,
             Some(1.0),
+            middle.timestamp_millis() - 1,
+        );
+        insert(
+            &connection,
+            "opencode",
+            "boundary",
+            "free",
+            60,
+            20,
+            15,
+            None,
+            middle.timestamp_millis(),
+        );
+        insert(
+            &connection,
+            "omp",
+            "at-now",
+            "m",
+            1,
+            0,
+            0,
+            None,
             now.timestamp_millis(),
         );
-        set_watermark(&connection, current.timestamp_millis());
-        let hours = reader(connection).hourly_24h(&now).expect("hours");
-        assert_eq!(hours.len(), 24);
-        assert_eq!(hours[23].hour, 14);
-        assert_eq!(hours[23].tokens, 100);
-        assert_eq!(hours[21].tokens, 1234);
-        assert_eq!(hours[22].tokens, 0);
+        insert(
+            &connection,
+            "omp",
+            "future",
+            "m",
+            999,
+            0,
+            0,
+            None,
+            now.timestamp_millis() + 1,
+        );
+
+        let halves = reader(connection)
+            .half_hourly_24h(&now)
+            .expect("half-hours");
+        assert_eq!(halves.len(), 48);
+        assert_eq!(
+            (halves[44].hour, halves[44].minute, halves[44].tokens),
+            (13, 0, 25)
+        );
+        assert_eq!(
+            (halves[45].hour, halves[45].minute, halves[45].tokens),
+            (13, 30, 75)
+        );
+        assert_eq!(halves[46].tokens, 0);
+        assert_eq!(halves[47].tokens, 1);
+        assert_eq!(halves[47].start_ms, current.timestamp_millis());
+        assert!(halves[..44].iter().all(|slot| slot.tokens == 0));
+        assert!(
+            halves
+                .windows(2)
+                .all(|pair| pair[1].start_ms - pair[0].start_ms == HALF_HOUR_MS)
+        );
     }
 
     #[test]
-    fn load_without_hourly_table_keeps_totals() {
+    fn half_hour_window_boundaries_are_half_open_and_old_events_stay_out() {
+        let connection = seeded_events_only();
+        let now = Local
+            .with_ymd_and_hms(2026, 12, 6, 14, 37, 0)
+            .single()
+            .expect("now");
+        let origin = half_hour_start(now) - ChronoDuration::minutes(47 * 30);
+        let origin_ms = origin.timestamp_millis();
+        for (id, tokens, at) in [
+            ("too-old", 999, origin_ms - 1),
+            ("first", 40, origin_ms),
+            ("last-in-first", 10, origin_ms + HALF_HOUR_MS - 1),
+            ("second", 60, origin_ms + HALF_HOUR_MS),
+        ] {
+            insert(&connection, "omp", id, "m", tokens, 0, 0, None, at);
+        }
+        let halves = reader(connection)
+            .half_hourly_24h(&now)
+            .expect("half-hours");
+        assert_eq!(halves[0].start_ms, origin_ms);
+        assert_eq!(halves[0].tokens, 50);
+        assert_eq!(halves[1].tokens, 60);
+        assert_eq!(halves.iter().map(|slot| slot.tokens).sum::<u64>(), 110);
+    }
+
+    #[test]
+    fn load_without_hourly_table_keeps_totals_and_fills_empty_half_hours() {
+        let empty = reader(seeded_events_only()).load(None).expect("empty load");
+        assert_eq!(empty.half_hourly_24h.len(), 48);
+        assert!(empty.half_hourly_24h.iter().all(|slot| slot.tokens == 0));
+
         let connection = seeded_events_only();
         let at = Local::now().timestamp_millis();
         insert(&connection, "omp", "1", "m", 10, 0, 1, Some(0.5), at);
         let stats = reader(connection).load(None).expect("load");
         assert!(stats.error.is_none());
         assert_eq!(stats.all_total.tokens, 11);
-        assert_eq!(stats.hourly_24h.len(), 24);
+        assert_eq!(stats.half_hourly_24h.len(), 48);
         assert_eq!(
-            stats.hourly_24h.iter().map(|hour| hour.tokens).sum::<u64>(),
+            stats
+                .half_hourly_24h
+                .iter()
+                .map(|slot| slot.tokens)
+                .sum::<u64>(),
             11
         );
     }
 
     #[test]
-    fn unarchived_closed_hour_uses_raw_events() {
-        let connection = seeded();
-        let now = Local
-            .with_ymd_and_hms(2026, 12, 6, 14, 37, 0)
-            .single()
-            .expect("now");
-        let current = hour_start(now);
-        let two_hours_ago = current - ChronoDuration::hours(2);
-        let one_hour_ago = current - ChronoDuration::hours(1);
-        archive_hour(&connection, two_hours_ago, 1234);
-        insert(
-            &connection,
-            "omp",
-            "closed",
-            "m",
-            70,
-            0,
-            30,
-            Some(1.0),
-            (one_hour_ago + ChronoDuration::minutes(15)).timestamp_millis(),
-        );
-        set_watermark(&connection, one_hour_ago.timestamp_millis());
-        let hours = reader(connection).hourly_24h(&now).expect("hours");
-        assert_eq!(hours[21].tokens, 1234);
-        assert_eq!(hours[22].tokens, 100);
-        assert_eq!(hours[23].tokens, 0);
-    }
-
-    #[test]
-    fn elapsed_hour_buckets_follow_timestamps() {
-        let connection = seeded();
-        let now = Local
-            .with_ymd_and_hms(2026, 12, 6, 14, 37, 0)
-            .single()
-            .expect("now");
-        let current = hour_start(now);
-        let origin = current - ChronoDuration::hours(23);
-        insert(
-            &connection,
-            "omp",
-            "h0",
-            "m",
-            40,
-            0,
-            0,
-            Some(0.0),
-            origin.timestamp_millis() + 1_000,
-        );
-        insert(
-            &connection,
-            "omp",
-            "h1",
-            "m",
-            60,
-            0,
-            0,
-            Some(0.0),
-            origin.timestamp_millis() + 3_600_000 + 1_000,
-        );
-        let hours = reader(connection).hourly_24h(&now).expect("hours");
-        assert_eq!(hours[0].tokens, 40);
-        assert_eq!(hours[1].tokens, 60);
-    }
-
-    #[test]
-    fn repeated_local_hours_ignore_archive_totals() {
-        let connection = seeded();
-        let now = Local
-            .with_ymd_and_hms(2026, 12, 6, 14, 37, 0)
-            .single()
-            .expect("now");
-        let current = hour_start(now);
-        let mut slots: Vec<_> = (0..24i64)
-            .map(|back| current - ChronoDuration::hours(23 - back))
-            .collect();
-        slots[5] = slots[4] + ChronoDuration::minutes(1);
-        archive_hour(&connection, slots[4], 5000);
-        set_watermark(&connection, current.timestamp_millis());
-        let hours = reader(connection)
-            .hourly_for_slots(&slots, &now)
-            .expect("hours");
-        assert_eq!(hours[4].tokens, 0);
-        assert_eq!(hours[5].tokens, 0);
-    }
-
-    #[test]
-    fn repeated_local_hours_are_detected_from_clock_keys() {
-        let first = Local
-            .with_ymd_and_hms(2026, 12, 6, 1, 0, 0)
-            .single()
-            .expect("first");
-        let same_hour = first + ChronoDuration::minutes(30);
-        let later = first + ChronoDuration::hours(2);
-        assert!(repeated_local_hours(&[first, same_hour]));
-        assert!(!repeated_local_hours(&[first, later]));
-    }
-
-    #[test]
-    fn archive_lookup_uses_the_day_range_across_midnight() {
-        let connection = seeded();
+    fn half_hours_keep_their_dates_and_values_across_midnight() {
+        let connection = seeded_events_only();
         let now = Local
             .with_ymd_and_hms(2026, 12, 6, 0, 37, 0)
             .single()
             .expect("now");
-        let current = hour_start(now);
-        let yesterday = current - ChronoDuration::hours(1);
-        archive_hour(&connection, yesterday, 777);
-        set_watermark(&connection, current.timestamp_millis());
-        let hours = reader(connection).hourly_24h(&now).expect("hours");
-        assert_eq!(hours[22].hour, 23);
-        assert_eq!(hours[22].tokens, 777);
-        assert_eq!(hours[23].hour, 0);
+        let current = half_hour_start(now);
+        let midnight = current - ChronoDuration::minutes(30);
+        insert(
+            &connection,
+            "omp",
+            "yesterday",
+            "m",
+            77,
+            0,
+            0,
+            None,
+            midnight.timestamp_millis() - 1,
+        );
+        insert(
+            &connection,
+            "omp",
+            "midnight",
+            "m",
+            23,
+            0,
+            0,
+            None,
+            midnight.timestamp_millis(),
+        );
+        insert(
+            &connection,
+            "omp",
+            "today",
+            "m",
+            11,
+            0,
+            0,
+            None,
+            current.timestamp_millis(),
+        );
+        let halves = reader(connection)
+            .half_hourly_24h(&now)
+            .expect("half-hours");
+        assert_eq!(
+            (halves[45].hour, halves[45].minute, halves[45].tokens),
+            (23, 30, 77)
+        );
+        assert_eq!(
+            (halves[46].hour, halves[46].minute, halves[46].tokens),
+            (0, 0, 23)
+        );
+        assert_eq!(
+            (halves[47].hour, halves[47].minute, halves[47].tokens),
+            (0, 30, 11)
+        );
+        assert_eq!(
+            Local
+                .timestamp_millis_opt(halves[45].start_ms)
+                .single()
+                .unwrap()
+                .day(),
+            5
+        );
+        assert_eq!(
+            Local
+                .timestamp_millis_opt(halves[46].start_ms)
+                .single()
+                .unwrap()
+                .day(),
+            6
+        );
+    }
+
+    #[test]
+    fn elapsed_buckets_keep_repeated_dst_clock_times_distinct() {
+        // Fixed offsets model the two occurrences without changing the
+        // process-wide TZ while Rust tests run concurrently.
+        let slots = [
+            "2026-10-25T02:00:00+02:00",
+            "2026-10-25T02:30:00+02:00",
+            "2026-10-25T02:00:00+01:00",
+            "2026-10-25T02:30:00+01:00",
+            "2026-10-25T03:00:00+01:00",
+        ]
+        .map(|at| chrono::DateTime::parse_from_rfc3339(at).unwrap());
+        let connection = seeded_events_only();
+        for (index, (slot, tokens)) in slots.iter().zip([11, 12, 21, 22, 31]).enumerate() {
+            insert(
+                &connection,
+                "omp",
+                &index.to_string(),
+                "m",
+                tokens,
+                0,
+                0,
+                None,
+                slot.timestamp_millis() + 15 * 60 * 1000,
+            );
+        }
+        let now_ms = slots.last().unwrap().timestamp_millis() + 20 * 60 * 1000;
+        let halves = reader(connection)
+            .half_hourly_for_slots(&slots, now_ms)
+            .expect("half-hours");
+        assert_eq!(
+            halves.iter().map(|slot| slot.tokens).collect::<Vec<_>>(),
+            [11, 12, 21, 22, 31]
+        );
+        assert_eq!(
+            (halves[0].hour, halves[0].minute),
+            (halves[2].hour, halves[2].minute)
+        );
+        assert_eq!(halves[2].start_ms - halves[0].start_ms, 3_600_000);
+        assert!(
+            halves
+                .windows(2)
+                .all(|pair| pair[1].start_ms - pair[0].start_ms == HALF_HOUR_MS)
+        );
+
+        for clock in [
+            "2026-10-25T02:37:41.123+02:00",
+            "2026-10-25T02:37:41.123+01:00",
+        ] {
+            let now = chrono::DateTime::parse_from_rfc3339(clock).unwrap();
+            let start = half_hour_start(now);
+            assert_eq!(
+                (
+                    start.hour(),
+                    start.minute(),
+                    start.second(),
+                    start.nanosecond()
+                ),
+                (2, 30, 0, 0)
+            );
+            assert_eq!(start.offset(), now.offset());
+            assert_eq!(now.timestamp_millis() - start.timestamp_millis(), 461_123);
+        }
+    }
+
+    #[test]
+    fn elapsed_buckets_skip_nonexistent_dst_clock_times() {
+        let slots = [
+            "2026-03-29T01:30:00+01:00",
+            "2026-03-29T03:00:00+02:00",
+            "2026-03-29T03:30:00+02:00",
+        ]
+        .map(|at| chrono::DateTime::parse_from_rfc3339(at).unwrap());
+        let connection = seeded_events_only();
+        for (index, slot) in slots.iter().enumerate() {
+            insert(
+                &connection,
+                "omp",
+                &index.to_string(),
+                "m",
+                index as i64 + 1,
+                0,
+                0,
+                None,
+                slot.timestamp_millis(),
+            );
+        }
+        let now_ms = slots.last().unwrap().timestamp_millis();
+        let halves = reader(connection)
+            .half_hourly_for_slots(&slots, now_ms)
+            .expect("half-hours");
+        assert_eq!(
+            halves
+                .iter()
+                .map(|slot| (slot.hour, slot.minute, slot.tokens))
+                .collect::<Vec<_>>(),
+            [(1, 30, 1), (3, 0, 2), (3, 30, 3)]
+        );
+        assert!(
+            halves
+                .windows(2)
+                .all(|pair| pair[1].start_ms - pair[0].start_ms == HALF_HOUR_MS)
+        );
     }
 
     #[test]

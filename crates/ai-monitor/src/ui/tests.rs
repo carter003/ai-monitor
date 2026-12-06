@@ -1,8 +1,9 @@
 use super::*;
 use crate::{
-    model::{Card, FetchError, HourUsage, Meter, ModelUsage, Source, UsageTotal},
+    model::{Card, FetchError, HalfHourUsage, Meter, ModelUsage, Source, UsageTotal},
     remote::{RemoteStatus, RemoteView},
 };
+use chrono::TimeZone;
 use ratatui::{Terminal, backend::TestBackend, buffer::Buffer};
 use std::time::{Duration, Instant};
 fn draw(
@@ -85,13 +86,26 @@ fn sample_usage() -> UsageStats {
                 cost: Some(3.5),
             })
             .collect(),
-        hourly_24h: (0..24)
-            .map(|index| HourUsage {
-                hour: index,
-                tokens: if index == 12 {
+        half_hourly_24h: (0..48)
+            .map(|index| HalfHourUsage {
+                start_ms: chrono::Local
+                    .with_ymd_and_hms(
+                        2026,
+                        12,
+                        6,
+                        u32::from(index / 2),
+                        u32::from(index % 2 * 30),
+                        0,
+                    )
+                    .single()
+                    .unwrap()
+                    .timestamp_millis(),
+                hour: index / 2,
+                minute: index % 2 * 30,
+                tokens: if index == 24 {
                     96_000_000
                 } else {
-                    1_000_000u64 + u64::from(index) * 500_000
+                    1_000_000u64 + u64::from(index) * 250_000
                 },
             })
             .collect(),
@@ -349,7 +363,7 @@ fn a_missing_database_says_so_instead_of_showing_zeros() {
 }
 
 #[test]
-fn fallback_hourly_trend_stays_within_the_viewport() {
+fn fallback_half_hour_trend_stays_within_the_viewport() {
     let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
     let mut view = View::default();
     terminal
@@ -379,7 +393,7 @@ fn fallback_hourly_trend_stays_within_the_viewport() {
 #[test]
 fn the_total_survives_a_short_pane_without_a_double_frame() {
     let (text, _) = render(&sample_usage(), 80, 13);
-    assert!(text.contains("累计"), "{text}");
+    assert!(text.contains('累') && text.contains('计'), "{text}");
     assert!(text.contains("126.3B"), "{text}");
     assert!(text.contains("$1.25") && text.contains("$318.6"), "{text}");
     assert!(!text.contains('╔') && !text.contains('╚'));
@@ -483,8 +497,8 @@ fn the_ai_column_splits_a_trend_over_a_bottom_aligned_route_grid() {
     assert_eq!(trend.height + routes.height, bottom.height);
     assert_eq!(trend.bottom(), routes.y);
     assert!(trend.height > routes.height, "{trend:?} {routes:?}");
-    assert_eq!(routes.width, 45, "{routes:?}");
-    assert_eq!(quota.width, 30, "{quota:?}");
+    assert_eq!(routes.width, 53, "{routes:?}");
+    assert_eq!(quota.width, 22, "{quota:?}");
 
     let mut terminal = Terminal::new(TestBackend::new(120, 48)).unwrap();
     let mut view = View::default();
@@ -503,7 +517,7 @@ fn the_ai_column_splits_a_trend_over_a_bottom_aligned_route_grid() {
         })
         .unwrap();
     let text = buffer_text(terminal.backend().buffer());
-    assert_eq!(text.matches("Token 趋势 · 最近24小时").count(), 1, "{text}");
+    assert_eq!(text.matches("Token 趋势 · 半小时").count(), 1, "{text}");
     // The 24H model table is restored inside the token panel.
     assert_eq!(text.matches("模型用量 · 最近24小时").count(), 1, "{text}");
     let buffer = terminal.backend().buffer();
@@ -543,6 +557,85 @@ fn the_ai_column_splits_a_trend_over_a_bottom_aligned_route_grid() {
     assert!(route_text.contains('┼'), "{route_text}");
     assert!(route_text.contains('│'), "{route_text}");
     assert!(!area_text(quota).contains('━'), "{text}");
+}
+
+#[test]
+fn the_full_day_keeps_48_columns_before_quotas_give_up_width() {
+    let mut usage = sample_usage();
+    for half_hour in &mut usage.half_hourly_24h {
+        half_hour.tokens = 113_800_000;
+    }
+    let network = network_fixture();
+    for (width, quota_width) in [(114, 19), (115, 19), (120, 22), (124, 26), (160, 26)] {
+        let right = Rect::new(sidebar_width(width), 0, width - sidebar_width(width), 47);
+        let needed = token_panel_lines(
+            &usage,
+            Rect::new(right.x + 1, right.y + 1, right.width - 2, u16::MAX),
+        )
+        .len() as u16;
+        let (_, bottom) = right_rects(right, needed);
+        let bottom = bottom.expect("lower region");
+        let rects = bottom_rects(bottom, &usage, &network, Instant::now());
+        let trend = rects.trend.expect("trend panel");
+        let quota = rects.quota.expect("quota panel");
+        assert!(trend.width >= 53, "{width}: {trend:?}");
+        assert_eq!(quota.width, quota_width, "{width}: {quota:?}");
+        assert_eq!(quota.bottom(), bottom.bottom(), "{width}");
+
+        let mut terminal = Terminal::new(TestBackend::new(width, 48)).unwrap();
+        let mut view = View::default();
+        terminal
+            .draw(|frame| {
+                super::draw(
+                    frame,
+                    &SystemStats::default(),
+                    &[],
+                    &usage,
+                    &network,
+                    &remote_fixture(),
+                    &mut view,
+                    100,
+                )
+            })
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        let text = buffer_text(buffer);
+        assert!(
+            text.contains("X10M") && text.contains("峰值 113.8M"),
+            "{text}"
+        );
+        let data: Vec<_> = (trend.x + 1..trend.right() - 1)
+            .filter(|&x| {
+                let cell = &buffer[(x, trend.bottom() - 4)];
+                cell.fg == CYAN && cell.symbol() == "│"
+            })
+            .collect();
+        assert_eq!(data.len(), 48, "{width}: {text}");
+        assert!(
+            data.windows(2).all(|pair| pair[1] - pair[0] == 1),
+            "{width}: {text}"
+        );
+        let labels: Vec<_> = ["00", "06", "12", "18", "24"]
+            .into_iter()
+            .map(|label| {
+                (trend.x + 1..trend.right() - 2)
+                    .find(|&x| {
+                        let row = trend.bottom() - 2;
+                        buffer[(x, row)].symbol() == &label[..1]
+                            && buffer[(x + 1, row)].symbol() == &label[1..]
+                    })
+                    .unwrap_or_else(|| panic!("{width}: missing {label}: {text}"))
+            })
+            .collect();
+        assert_eq!(labels[4] - labels[0], 48, "{width}: {text}");
+        assert!(
+            labels.windows(2).all(|pair| pair[1] - pair[0] == 12),
+            "{width}: {text}"
+        );
+        for index in 0..4 {
+            assert_eq!(data[index * 12], labels[index] + 1, "{width}: {text}");
+        }
+    }
 }
 
 #[test]
@@ -699,6 +792,71 @@ fn both_trend_graphs_share_one_height_and_a_fixed_scale() {
 }
 
 #[test]
+fn system_and_ai_borders_align_at_odd_even_and_tall_heights() {
+    let local = SystemStats {
+        cpu: Some(40.),
+        cores: vec![5.; 12],
+        cpu_history: std::iter::repeat_n(40., 44).collect(),
+        ..SystemStats::default()
+    };
+    let remote = remote_fixture();
+    let network = network_fixture();
+    for height in [40, 41, 48, 49, 80, 81] {
+        let mut terminal = Terminal::new(TestBackend::new(120, height)).unwrap();
+        terminal
+            .draw(|frame| {
+                super::draw(
+                    frame,
+                    &local,
+                    &[],
+                    &sample_usage(),
+                    &network,
+                    &remote,
+                    &mut View::default(),
+                    100,
+                )
+            })
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        let sidebar = sidebar_width(120);
+        assert_eq!(buffer[(0, 0)].symbol(), "╭", "height={height}");
+        assert_eq!(buffer[(sidebar, 0)].symbol(), "╭", "height={height}");
+        assert_eq!(buffer[(0, height - 2)].symbol(), "╰", "height={height}");
+        assert_eq!(
+            buffer[(sidebar - 1, height - 2)].symbol(),
+            "╯",
+            "height={height}"
+        );
+        assert_eq!(buffer[(119, height - 2)].symbol(), "╯", "height={height}");
+
+        let (local_area, remote_area) =
+            left_rects(Rect::new(0, 0, sidebar, height - 1), &local, &remote);
+        let plot_height = |area: Rect| {
+            let row_contains = |y, needle: &str| {
+                let row: String = (area.x..area.right())
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect();
+                row.contains(needle)
+            };
+            // CJK continuation cells are spaces in the buffer. Use the ASCII
+            // heading prefix and footer scale to measure the actual plot.
+            let title = (area.y..area.bottom())
+                .find(|&y| row_contains(y, "CPU ") && row_contains(y, "峰"))
+                .unwrap_or_else(|| panic!("missing history at {height}: {}", buffer_text(buffer)));
+            let footer = (title + 1..area.bottom())
+                .find(|&y| row_contains(y, "0–100%"))
+                .unwrap();
+            assert_eq!(footer, area.bottom() - 2, "height={height}");
+            footer - title - 1
+        };
+        let local_plot = plot_height(local_area);
+        let remote_plot = plot_height(remote_area.unwrap());
+        assert_eq!(local_plot, remote_plot, "height={height}");
+        assert!((resources::MIN_PLOT_ROWS..=resources::MAX_PLOT_ROWS).contains(&local_plot));
+    }
+}
+
+#[test]
 fn an_unconfigured_remote_host_says_how_to_enable_it() {
     let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
     let mut view = View::default();
@@ -782,21 +940,22 @@ fn the_layout_splits_system_left_and_ai_right() {
     // Both the 24H and monthly model tables share the same column format.
     assert_eq!(text.matches("IN(缓存)").count(), 2, "{text}");
     assert_eq!(text.matches("THINK").count(), 2, "{text}");
-    // The five periods share a row; their money sits in the next one.
+    // The five periods share two rows: vertical labels beside token/money.
     let rows: Vec<_> = text.lines().collect();
     let summary = rows
         .iter()
-        .find(|row| row.contains("当日"))
+        .find(|row| row.contains("1.4M"))
         .unwrap_or_else(|| panic!("no summary row: {text}"));
-    for label in ["当日", "本周", "本月", "累计", "平均"] {
+    for label in ["当", "本", "累", "平"] {
         assert!(summary.contains(label), "missing {label}: {summary}");
     }
-    assert_eq!(rows.iter().filter(|row| row.contains("当日")).count(), 1);
     let money = rows
         .iter()
         .find(|row| row.contains("$1.25"))
         .unwrap_or_else(|| panic!("no money row: {text}"));
-    assert!(!money.contains("当日"), "{money}");
+    for label in ["日", "周", "月", "计", "均", "天"] {
+        assert!(money.contains(label), "missing {label}: {money}");
+    }
 }
 
 #[test]

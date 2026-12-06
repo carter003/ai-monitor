@@ -54,10 +54,14 @@ fn summaries_are_peers_above_two_full_width_model_tables() {
     let rendered = lines(&usage, 120, 40);
     let text = text(&rendered);
     let summary = rendered[0].to_string();
-    for label in ["当日", "本周", "本月", "累计12天", "平均"] {
+    for label in ["当", "累 12", "平"] {
         assert_eq!(summary.matches(label).count(), 1, "{summary}");
     }
+    assert_eq!(summary.matches('本').count(), 2, "{summary}");
     let money = rendered[1].to_string();
+    for label in ["日", "周", "月", "计 天", "均"] {
+        assert_eq!(money.matches(label).count(), 1, "{money}");
+    }
     assert!(money.contains("$318.6"), "{money}");
     assert!(!money.contains("当日"), "{money}");
     assert!(!text.contains("历史累计"), "{text}");

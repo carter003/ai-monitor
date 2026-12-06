@@ -153,12 +153,17 @@ pub struct UsageTotal {
     pub cost: f64,
 }
 
-/// One local hour in the rolling 24-hour token trend.
+/// One real half-hour bucket in the rolling 24-hour token trend.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct HourUsage {
+pub struct HalfHourUsage {
+    /// UTC epoch milliseconds at the bucket's start. Repeated local clock
+    /// times during DST fall-back retain distinct bucket identities.
+    pub start_ms: i64,
     /// Local hour of day, 0..=23.
     pub hour: u8,
-    /// Gross input plus output tokens for that hour.
+    /// Local minute at the bucket's start, 0 or 30.
+    pub minute: u8,
+    /// Gross input plus output tokens in this real half-hour bucket.
     pub tokens: u64,
 }
 
@@ -167,8 +172,10 @@ pub struct HourUsage {
 pub struct UsageStats {
     /// Rolling 24-hour top six, already ordered by total tokens descending.
     pub models: Vec<ModelUsage>,
-    /// Rolling 24 local hours, oldest first, for the hourly trend panel.
-    pub hourly_24h: Vec<HourUsage>,
+    /// The latest 48 real half-hours, oldest first, including the current
+    /// partial bucket. Empty buckets remain present; local clock labels may
+    /// repeat or skip across a daylight-saving transition.
+    pub half_hourly_24h: Vec<HalfHourUsage>,
     /// Current-month top ten, already ordered by total tokens descending.
     pub month_models: Vec<ModelUsage>,
     pub day_total: UsageTotal,

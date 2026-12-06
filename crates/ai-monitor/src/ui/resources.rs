@@ -427,7 +427,7 @@ fn history(frame: &mut Frame, area: Rect, stats: &SystemStats) {
     );
 }
 
-fn cores_and_history(frame: &mut Frame, area: Rect, stats: &SystemStats) {
+fn cores_and_history(frame: &mut Frame, area: Rect, stats: &SystemStats, max_plot_rows: u16) {
     if area.height == 0 || area.width == 0 {
         return;
     }
@@ -460,15 +460,26 @@ fn cores_and_history(frame: &mut Frame, area: Rect, stats: &SystemStats) {
         );
     }
     if show_history {
+        let remaining = slice(area, 0, rows as u16 + 1, area.width, area.height);
+        let height = remaining.height.min(max_plot_rows.min(MAX_PLOT_ROWS) + 2);
+        // Keep the footer beside the bottom border. An odd shared-layout row
+        // or a very tall terminal adds breathing room above the graph, not a
+        // different CPU scale or a gap below the panel.
         history(
             frame,
-            slice(area, 0, rows as u16 + 1, area.width, area.height),
+            slice(
+                remaining,
+                0,
+                remaining.height - height,
+                remaining.width,
+                height,
+            ),
             stats,
         );
     }
 }
 
-pub(super) fn draw_system(frame: &mut Frame, area: Rect, stats: &SystemStats) {
+pub(super) fn draw_system(frame: &mut Frame, area: Rect, stats: &SystemStats, max_plot_rows: u16) {
     let (title, color) = if stats.error.is_some() {
         (" 系统资源 · 读取失败 ", AMBER)
     } else if area.width >= 28 {
@@ -477,12 +488,19 @@ pub(super) fn draw_system(frame: &mut Frame, area: Rect, stats: &SystemStats) {
         (" 系统资源 ", CYAN)
     };
     let inner = panel(frame, area, title, color);
-    draw_body(frame, inner, stats, false, stats.error.as_deref());
+    draw_body(
+        frame,
+        inner,
+        stats,
+        false,
+        stats.error.as_deref(),
+        max_plot_rows,
+    );
 }
 
 /// A second host, same panel: the remote stream feeds `SystemStats` through
 /// the same parsers, so only the title and the connection notice differ.
-pub(super) fn draw_remote(frame: &mut Frame, area: Rect, view: &RemoteView) {
+pub(super) fn draw_remote(frame: &mut Frame, area: Rect, view: &RemoteView, max_plot_rows: u16) {
     let (title, color) = match (&view.status, view.configured) {
         (_, false) => (format!(" {} · 未配置 ", view.label), MUTED),
         (RemoteStatus::Live, _) => (format!(" {} · 系统资源 · 已用 ", view.label), CYAN),
@@ -544,7 +562,7 @@ pub(super) fn draw_remote(frame: &mut Frame, area: Rect, view: &RemoteView) {
     } else {
         inner
     };
-    draw_body(frame, inner, &view.stats, true, None);
+    draw_body(frame, inner, &view.stats, true, None, max_plot_rows);
 }
 
 fn panel(frame: &mut Frame, area: Rect, title: &str, color: Color) -> Rect {
@@ -565,6 +583,7 @@ fn draw_body(
     stats: &SystemStats,
     disk_row: bool,
     error: Option<&str>,
+    max_plot_rows: u16,
 ) {
     let pad = if inner.width >= 26 { 1 } else { 0 };
     let inner = slice(
@@ -674,7 +693,12 @@ fn draw_body(
         );
         y += 1;
     }
-    cores_and_history(frame, slice(inner, 0, y, inner.width, inner.height), stats);
+    cores_and_history(
+        frame,
+        slice(inner, 0, y, inner.width, inner.height),
+        stats,
+        max_plot_rows,
+    );
 }
 
 #[cfg(test)]
