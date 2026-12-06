@@ -316,6 +316,22 @@ fn the_remote_panel_adds_a_disk_usage_row() {
 }
 
 #[test]
+fn failed_disk_refresh_renders_unavailable_while_other_metrics_stay_live() {
+    let mut remote = RemoteView::new("remote-fixture".into(), true);
+    remote.apply(crate::remote::RemoteUpdate::Sample(Box::new(fixture())));
+    assert_eq!(remote.stats.disk_total, 0);
+    let mut terminal = Terminal::new(TestBackend::new(48, 20)).unwrap();
+    terminal
+        .draw(|frame| draw_remote(frame, frame.area(), &remote))
+        .unwrap();
+    let text = text_of(terminal.backend().buffer());
+    let disk_row = text.lines().find(|line| line.contains("硬盘")).unwrap();
+    assert!(disk_row.contains("不可用"), "{text}");
+    assert!(!disk_row.contains("GiB"), "{text}");
+    assert!(text.contains("6.7/19.5 GiB"), "{text}");
+}
+
+#[test]
 fn the_first_remote_snapshot_shows_metrics_while_cpu_warms_up() {
     let mut stats = fixture();
     stats.cpu = None;

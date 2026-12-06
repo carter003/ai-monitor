@@ -15,7 +15,7 @@ mod summary;
 #[cfg(test)]
 mod tests;
 
-/// The 24H table keeps its rows before the monthly one gives any up.
+/// Keep recent model rows first; empty-state notes only use spare rows.
 pub(super) fn lines(usage: &UsageStats, width: u16, height: usize) -> Vec<Line<'static>> {
     if width == 0 || height == 0 {
         return vec![];
@@ -24,39 +24,35 @@ pub(super) fn lines(usage: &UsageStats, width: u16, height: usize) -> Vec<Line<'
     let summary = summary::lines(usage, width);
     let max24 = usage.models.len().min(6);
     let max30 = usage.month_models.len().min(10);
-    let section_rows = |n: usize, list_len: usize| -> usize {
-        if list_len == 0 {
-            2
-        } else if n == 0 {
-            0
-        } else {
-            2 + n
-        }
-    };
-    let cost = |n24: usize, n30: usize| -> usize {
-        let s24 = section_rows(n24, usage.models.len());
-        let s30 = section_rows(n30, usage.month_models.len());
-        summary.len() + s24 + s30 + usize::from(s24 > 0) + usize::from(s30 > 0)
-    };
+    let section_rows = |n: usize| if n == 0 { 0 } else { 3 + n };
     for n24 in (0..=max24).rev() {
         for n30 in (0..=max30).rev() {
-            if cost(n24, n30) <= height {
-                return build(usage, width, &summary, n24, n30);
+            let needed = summary.len() + section_rows(n24) + section_rows(n30);
+            if needed <= height {
+                return build(usage, width, &summary, n24, n30, height - needed);
             }
         }
     }
     summary.into_iter().take(height).collect()
 }
 
-/// A section is one blank row, one heading and a table that carries its own
-/// header row; a section without rows is not drawn at all.
+/// A populated section is one blank row, one heading and a table that carries
+/// its own header row. Empty sections use only unreserved rows.
 fn build(
     usage: &UsageStats,
     width: usize,
     summary: &[Line<'static>],
     n24: usize,
     n30: usize,
+    mut spare_rows: usize,
 ) -> Vec<Line<'static>> {
+    let mut reserve_empty_section = || {
+        if spare_rows < 3 {
+            return false;
+        }
+        spare_rows -= 3;
+        true
+    };
     let heading = |text: &str| {
         Line::styled(
             truncate(text, width),
@@ -65,7 +61,7 @@ fn build(
     };
     let note = |text: &str| Line::styled(truncate(text, width), Style::default().fg(MUTED));
     let mut result = summary.to_vec();
-    if n24 > 0 || usage.models.is_empty() {
+    if n24 > 0 || (usage.models.is_empty() && reserve_empty_section()) {
         result.push(Line::raw(""));
         result.push(heading(" 模型用量 · 最近24小时"));
         if usage.models.is_empty() {
@@ -74,7 +70,7 @@ fn build(
             result.extend(model_table(&usage.models, width, n24));
         }
     }
-    if n30 > 0 || usage.month_models.is_empty() {
+    if n30 > 0 || (usage.month_models.is_empty() && reserve_empty_section()) {
         result.push(Line::raw(""));
         let title = if n30 == 0 {
             " 本月模型 · Token".to_owned()

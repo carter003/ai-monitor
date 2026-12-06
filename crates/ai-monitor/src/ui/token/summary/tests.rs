@@ -71,6 +71,22 @@ fn a_pane_too_narrow_for_money_drops_only_the_money() {
 }
 
 #[test]
+fn money_survives_when_only_single_space_separators_fit() {
+    for width in 85..=88 {
+        let rows = lines(&usage(), width);
+        let rendered = text(&rows);
+        assert_eq!(rows.len(), 1, "{width}: {rendered}");
+        assert_eq!(rows[0].width(), width, "{width}: {rendered}");
+        assert_eq!(rendered.matches('$').count(), 5, "{width}: {rendered}");
+        assert!(rendered.contains("$146.3"), "{width}: {rendered}");
+        assert_eq!(rendered.matches("$548.8").count(), 3, "{width}: {rendered}");
+        assert!(rendered.contains("$137"), "{width}: {rendered}");
+    }
+    let rendered = text(&lines(&usage(), 84));
+    assert!(!rendered.contains('$'), "{rendered}");
+}
+
+#[test]
 fn average_is_derived_from_cumulative_total_and_running_days() {
     let rendered = text(&lines(&usage(), 120));
     // 4.2B / 4 = 1.05B -> existing compact formatter displays 1.1B.

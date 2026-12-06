@@ -241,11 +241,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
             dirty = true;
         }
-        if let Some(handle) = &remote_handle {
-            for update in handle.updates.try_iter() {
-                remote.apply(update);
-                dirty = true;
-            }
+        if let Some(handle) = &remote_handle
+            && let Some(latest) = handle.updates.try_take()
+        {
+            remote = latest;
+            dirty = true;
         }
         if tick.elapsed() >= Duration::from_secs(1) {
             sampler.sample();

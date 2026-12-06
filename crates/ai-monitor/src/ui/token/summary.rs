@@ -161,7 +161,13 @@ pub(super) fn lines(usage: &UsageStats, width: usize) -> Vec<Line<'static>> {
     }
     let totals = items(usage);
     // First form that fits on one line wins: money before padding before wrap.
-    for (with_cost, separator) in [(true, RULE), (true, WIDE), (false, WIDE), (false, NARROW)] {
+    for (with_cost, separator) in [
+        (true, RULE),
+        (true, WIDE),
+        (true, NARROW),
+        (false, WIDE),
+        (false, NARROW),
+    ] {
         let used = totals
             .iter()
             .map(|item| item_width(item, with_cost))

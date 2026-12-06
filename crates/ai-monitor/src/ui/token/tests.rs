@@ -82,6 +82,44 @@ fn summaries_adapt_to_width_without_overflow() {
 }
 
 #[test]
+fn an_empty_month_uses_only_space_left_after_recent_models() {
+    let mut usage = usage();
+    usage.month_models.clear();
+    let summary_height = summary::lines(&usage, 120).len();
+    for available in 4..=7 {
+        let height = summary_height + available;
+        let rendered = lines(&usage, 120, height);
+        let rendered_text = text(&rendered);
+        assert!(rendered.len() <= height, "{rendered_text}");
+        assert!(rendered_text.contains("deepseek-v4-fl"), "{rendered_text}");
+        assert_eq!(
+            rendered_text.contains("暂无本月用量记录"),
+            available >= 7,
+            "{available}: {rendered_text}"
+        );
+    }
+}
+
+#[test]
+fn an_empty_recent_period_uses_only_space_left_after_monthly_models() {
+    let mut usage = usage();
+    usage.models.clear();
+    let summary_height = summary::lines(&usage, 120).len();
+    for available in 4..=7 {
+        let height = summary_height + available;
+        let rendered = lines(&usage, 120, height);
+        let rendered_text = text(&rendered);
+        assert!(rendered.len() <= height, "{rendered_text}");
+        assert!(rendered_text.contains("gpt-6-astra"), "{rendered_text}");
+        assert_eq!(
+            rendered_text.contains("暂无用量记录"),
+            available >= 7,
+            "{available}: {rendered_text}"
+        );
+    }
+}
+
+#[test]
 fn model_table_keeps_total_and_cost_on_narrow_views() {
     let usage = usage();
     for width in 26..=40 {

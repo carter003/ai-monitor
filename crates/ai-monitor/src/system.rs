@@ -13,7 +13,7 @@ pub struct SystemStats {
     pub memory_total: u64,
     pub swap_used: u64,
     pub swap_total: u64,
-    /// Root filesystem usage; both stay 0 until a sample carries `df` output.
+    /// Root filesystem usage; both are 0 until read or after a failed refresh.
     pub disk_used: u64,
     pub disk_total: u64,
     pub network_rx_per_sec: Option<f64>,
@@ -60,8 +60,9 @@ pub struct ProcSample<'a> {
     pub net_dev: &'a str,
     pub diskstats: &'a str,
     pub devices: &'a HashSet<String>,
-    /// Raw `df -P -k /` output; empty when this sample does not carry it.
-    pub df: &'a str,
+    /// None skips a refresh; Some carries the result of an attempted refresh,
+    /// including empty/invalid output when it failed.
+    pub df: Option<&'a str>,
     pub marker_nanos: f64,
 }
 
@@ -118,7 +119,7 @@ impl SystemSampler {
             net_dev: &net_dev,
             diskstats: &diskstats,
             devices: &devices,
-            df: "",
+            df: None,
             marker_nanos,
         })
     }
@@ -166,10 +167,10 @@ impl SystemSampler {
             disk: disk_counters(sample.diskstats, sample.devices),
         };
         self.io_rates(counters, sample.marker_nanos);
-        // A sample without `df` keeps the previous figures instead of blanking
-        // the row; the local reader never carries one.
-        let (used, total) = disk_usage(sample.df);
-        if total > 0 {
+        // Scheduled gaps keep the previous figures; an attempted refresh must
+        // replace them even when it fails. The local reader always skips this.
+        if let Some(df) = sample.df {
+            let (used, total) = disk_usage(df);
             self.stats.disk_used = used;
             self.stats.disk_total = total;
         }
@@ -422,7 +423,7 @@ mod tests {
                 net_dev: net,
                 diskstats: disk,
                 devices,
-                df: "",
+                df: None,
                 marker_nanos,
             }
         }
@@ -474,7 +475,7 @@ mod tests {
                 net_dev: "h\nh\neth0: 1000 0 0 0 0 0 0 0 2000 0\n",
                 diskstats: "8 0 sda 1 0 10 0 2 0 20 0 0\n",
                 devices,
-                df: "",
+                df: None,
                 marker_nanos,
             }
         }
@@ -503,7 +504,7 @@ mod tests {
         assert_eq!(disk_usage(""), (0, 0));
 
         let devices = HashSet::new();
-        fn sample<'a>(df: &'a str, devices: &'a HashSet<String>) -> ProcSample<'a> {
+        fn sample<'a>(df: Option<&'a str>, devices: &'a HashSet<String>) -> ProcSample<'a> {
             ProcSample {
                 stat: "cpu 1 2 3 4\n",
                 meminfo: "MemTotal: 1 kB\n",
@@ -517,12 +518,34 @@ mod tests {
             }
         }
         let mut sampler = SystemSampler::new();
-        sampler.apply(&sample(DF, &devices)).expect("with df");
+        sampler.apply(&sample(Some(DF), &devices)).expect("with df");
         assert_eq!(sampler.stats.disk_used, 12_582_912 * 1024);
         assert_eq!(sampler.stats.disk_total, 52_428_800 * 1024);
-        sampler.apply(&sample("", &devices)).expect("without df");
+        sampler.apply(&sample(None, &devices)).expect("without df");
         assert_eq!(sampler.stats.disk_used, 12_582_912 * 1024);
         assert_eq!(sampler.stats.disk_total, 52_428_800 * 1024);
+        for failed in [
+            "",
+            "Filesystem 1024-blocks Used Available Capacity Mounted on\n",
+            "/dev/sda1 invalid 5 5 50% /\n",
+        ] {
+            sampler
+                .apply(&sample(Some(failed), &devices))
+                .expect("failed df is not a sample failure");
+            assert_eq!((sampler.stats.disk_used, sampler.stats.disk_total), (0, 0));
+            assert_eq!(sampler.stats.memory_total, 1024);
+            sampler.apply(&sample(None, &devices)).unwrap();
+            assert_eq!(
+                sampler.stats.disk_total, 0,
+                "a skip cannot revive failed data"
+            );
+            sampler.apply(&sample(Some(DF), &devices)).unwrap();
+            assert_eq!(
+                sampler.stats.disk_total,
+                52_428_800 * 1024,
+                "refresh recovers"
+            );
+        }
     }
 
     #[test]

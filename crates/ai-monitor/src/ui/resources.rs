@@ -590,7 +590,7 @@ fn draw_body(
     let mut y = 3;
     if disk_row {
         let disk = if stats.disk_total == 0 {
-            "采样中".into()
+            "不可用".into()
         } else {
             format!(
                 "{:.1}/{:.1} GiB",

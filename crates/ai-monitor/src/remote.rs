@@ -52,8 +52,15 @@ const SCRIPT: &str = r#"while IFS= read -r want; do
   while IFS= read -r line; do printf '%s\n' "$line"; done < /proc/uptime
   printf '@dev\n'
   while IFS= read -r line; do printf '%s\n' "$line"; done < /proc/net/dev
-  printf '@route\n'
-  while IFS= read -r line; do printf '%s\n' "$line"; done < /proc/net/route
+  printf '@route\nIface Destination Gateway Flags\n'
+  while read -r iface destination gateway flags rest; do
+    [ "$destination" = 00000000 ] || continue
+    case $flags in ''|*[!0-9a-fA-F]*) continue ;; esac
+    case $flags in ?|??|???|????) ;; *) continue ;; esac
+    case $flags in
+      *[13579bBdDfF]) printf '%s %s %s %s\n' "$iface" "$destination" "$gateway" "$flags"; break ;;
+    esac
+  done < /proc/net/route
   printf '@diskstats\n'
   while IFS= read -r line; do printf '%s\n' "$line"; done < /proc/diskstats
   printf '@block\n'
@@ -63,8 +70,10 @@ const SCRIPT: &str = r#"while IFS= read -r want; do
     set -- "$d"/holders/*
     if [ -e "$1" ]; then printf '%s 1\n' "$n"; else printf '%s 0\n' "$n"; fi
   done
-  printf '@df\n'
-  if [ "$want" = df ]; then df -P -k / 2>/dev/null; fi
+  if [ "$want" = df ]; then
+    printf '@df\n'
+    if ! LC_ALL=C df -P -k / 2>/dev/null; then printf '\n@df-failed\n'; fi
+  fi
   printf '@end\n'
 done"#;
 
@@ -163,9 +172,72 @@ impl RemoteView {
     }
 }
 
+/// Only a notification is queued; the state itself always replaces the last
+/// one. Reusing `RemoteView::apply` preserves both good data and failure details
+/// even when the UI misses an entire failure/reconnect cycle.
+struct RemoteSender {
+    view: Arc<Mutex<RemoteView>>,
+    notify: mpsc::SyncSender<()>,
+}
+
+pub struct RemoteUpdates {
+    view: Arc<Mutex<RemoteView>>,
+    notify: mpsc::Receiver<()>,
+}
+
+fn latest_updates(label: String) -> (RemoteSender, RemoteUpdates) {
+    let view = Arc::new(Mutex::new(RemoteView::new(label, true)));
+    let (notify, receiver) = mpsc::sync_channel(1);
+    (
+        RemoteSender {
+            view: Arc::clone(&view),
+            notify,
+        },
+        RemoteUpdates {
+            view,
+            notify: receiver,
+        },
+    )
+}
+
+impl RemoteSender {
+    fn publish(&self, update: RemoteUpdate) {
+        self.view
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .apply(update);
+        // A full queue already promises a read of the latest shared state.
+        let _ = self.notify.try_send(());
+    }
+}
+
+impl RemoteUpdates {
+    /// Consume the notification before reading state so a concurrent publish
+    /// cannot be acknowledged without its updated state being observed.
+    pub fn try_take(&self) -> Option<RemoteView> {
+        self.notify.try_recv().ok()?;
+        Some(
+            self.view
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .clone(),
+        )
+    }
+
+    #[cfg(test)]
+    fn recv_timeout(&self, timeout: Duration) -> Result<RemoteView, mpsc::RecvTimeoutError> {
+        self.notify.recv_timeout(timeout)?;
+        Ok(self
+            .view
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone())
+    }
+}
+
 /// Owns the sampler thread. Dropping it stops the thread and the SSH child.
 pub struct RemoteHandle {
-    pub updates: mpsc::Receiver<RemoteUpdate>,
+    pub updates: RemoteUpdates,
     stop: Arc<AtomicBool>,
     child: Arc<Mutex<Option<Child>>>,
 }
@@ -189,14 +261,14 @@ pub fn spawn(options: RemoteOptions) -> RemoteHandle {
 }
 
 fn spawn_with_timeout(options: RemoteOptions, timeout: Duration) -> RemoteHandle {
-    let (sender, updates) = mpsc::channel();
+    let (sender, updates) = latest_updates(options.label.clone());
     let stop = Arc::new(AtomicBool::new(false));
     let child = Arc::new(Mutex::new(None));
     let (worker_stop, worker_child) = (Arc::clone(&stop), Arc::clone(&child));
     thread::spawn(move || {
         let mut failures = 0u32;
         while !worker_stop.load(Ordering::Relaxed) {
-            let _ = sender.send(RemoteUpdate::Status(RemoteStatus::Connecting));
+            sender.publish(RemoteUpdate::Status(RemoteStatus::Connecting));
             let outcome = session(
                 &options,
                 &sender,
@@ -210,7 +282,7 @@ fn spawn_with_timeout(options: RemoteOptions, timeout: Duration) -> RemoteHandle
             }
             let message = outcome.err().unwrap_or_else(|| "SSH 连接已断开".to_owned());
             failures = failures.saturating_add(1);
-            let _ = sender.send(RemoteUpdate::Status(RemoteStatus::Failed(message)));
+            sender.publish(RemoteUpdate::Status(RemoteStatus::Failed(message)));
             if !sleep_until_stopped(&worker_stop, backoff(failures)) {
                 return;
             }
@@ -248,7 +320,7 @@ fn sleep_until_stopped(stop: &AtomicBool, total: Duration) -> bool {
 
 fn session(
     options: &RemoteOptions,
-    sender: &mpsc::Sender<RemoteUpdate>,
+    sender: &RemoteSender,
     stop: &AtomicBool,
     child_slot: &Mutex<Option<Child>>,
     failures: &mut u32,
@@ -261,6 +333,8 @@ fn session(
     command
         .args([
             "-T",
+            "-S",
+            "none",
             "-o",
             "BatchMode=yes",
             "-o",
@@ -333,7 +407,7 @@ fn session(
                 .map_err(SessionFailure::Parse)?;
             // A useful sample ends the consecutive-failure streak immediately.
             *failures = 0;
-            let _ = sender.send(RemoteUpdate::Sample(Box::new(sampler.stats.clone())));
+            sender.publish(RemoteUpdate::Sample(Box::new(sampler.stats.clone())));
             if !sleep_until_stopped(stop, options.interval) {
                 break;
             }
@@ -562,8 +636,8 @@ struct Record {
     net_dev: String,
     net_route: String,
     diskstats: String,
-    /// Raw `df -P -k /` output; empty when this record carried none.
-    df: String,
+    /// None means skipped; an empty Some means a failed refresh.
+    df: Option<String>,
     /// `(device, has holders)`; devices stacked on another one are excluded
     /// so their IO is not counted twice.
     block: Vec<(String, bool)>,
@@ -598,7 +672,7 @@ impl Record {
             net_dev: &self.net_dev,
             diskstats: &self.diskstats,
             devices: &devices,
-            df: &self.df,
+            df: self.df.as_deref(),
             marker_nanos,
         })
     }
@@ -635,6 +709,9 @@ fn read_record(reader: &mut impl BufRead) -> io::Result<Record> {
             if name == "end" {
                 return Ok(record);
             }
+            if matches!(name, "df" | "df-failed") {
+                record.df = Some(String::new());
+            }
             section = name.to_owned();
             continue;
         }
@@ -646,7 +723,7 @@ fn read_record(reader: &mut impl BufRead) -> io::Result<Record> {
             "dev" => &mut record.net_dev,
             "route" => &mut record.net_route,
             "diskstats" => &mut record.diskstats,
-            "df" => &mut record.df,
+            "df" => record.df.as_mut().expect("df section initialized"),
             "block" => {
                 if let Some((device, holders)) = text.split_once(' ') {
                     record.block.push((device.to_owned(), holders == "1"));
@@ -694,12 +771,227 @@ mod tests {
         format!("printf '%s' '{}'", SNAPSHOT.replace('\'', "'\\''"))
     }
 
+    fn script_fixture(route: &str, df_body: &str, requests: &[u8]) -> Vec<u8> {
+        let directory = tempfile::Builder::new()
+            .prefix("remote script ")
+            .tempdir()
+            .unwrap();
+        // Relative paths keep TMPDIR out of the shell source; the prefix exercises spaces.
+        let mut script = SCRIPT.to_owned();
+        for (name, contents) in [
+            ("stat", "cpu 100 0 0 900\ncpu0 50 0 0 450\n"),
+            ("meminfo", "MemTotal: 1000 kB\nMemAvailable: 400 kB\n"),
+            ("loadavg", "0.50 0.40 0.30 1/200 1\n"),
+            ("uptime", "1234.56 2000.00\n"),
+            ("net/dev", "h\nh\neth0: 1000 0 0 0 0 0 0 0 2000 0\n"),
+            ("net/route", route),
+            ("diskstats", "8 0 sda 1 0 10 0 2 0 20 0 0\n"),
+        ] {
+            let path = directory.path().join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, contents).unwrap();
+            script = script.replace(&format!("/proc/{name}"), &format!("./{name}"));
+        }
+        let block = directory.path().join("block");
+        fs::create_dir_all(block.join("sda/holders")).unwrap();
+        script = script.replace("/sys/block/", "./block/");
+        let df = directory.path().join("df");
+        fs::write(&df, format!("#!/bin/sh\n{df_body}\n")).unwrap();
+        fs::set_permissions(&df, fs::Permissions::from_mode(0o700)).unwrap();
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", &script])
+            .current_dir(directory.path())
+            .env("PATH", directory.path())
+            .env("LC_ALL", "C.utf8")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(requests).unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success());
+        output.stdout
+    }
+
+    #[test]
+    fn the_owned_ssh_connection_disables_multiplexing() {
+        let (directory, options) = fake_ssh(&format!(
+            "disabled=no\nwhile [ \"$#\" -gt 0 ]; do\n  if [ \"$1\" = -S ] && [ \"${{2-}}\" = none ]; then disabled=yes; fi\n  shift\ndone\n[ \"$disabled\" = yes ] || exit 99\nIFS= read -r request\n{}",
+            fixture_sample()
+        ));
+        let (_, samples) = run_session(&options, &mut 0, Duration::from_secs(2));
+        assert_eq!(samples.len(), 1, "SSH must receive -S none");
+        assert_reaped(&directory);
+    }
+
+    #[test]
+    fn the_script_filters_large_route_tables_before_framing() {
+        let mut route = "Iface Destination Gateway Flags\n".to_owned();
+        for _ in 0..4096 {
+            route.push_str(&format!("{:<127}\n", "eth1 01000000 00000000 0001"));
+        }
+        route.push_str("down0 00000000 00000000 0002\n");
+        route.push_str("invalid0 00000000 00000000 garbage1\n");
+        route.push_str("invalid1 00000000 00000000 10001\n");
+        route.push_str("eth0 00000000 0100007F 8001\n");
+        route.push_str("eth2 00000000 0100007F 0003\n");
+        assert!(route.len() > MAX_RECORD_BYTES);
+        let output = script_fixture(&route, "exit 99", b"\n");
+        assert!(output.len() < MAX_RECORD_BYTES);
+        let record = read_record(&mut Cursor::new(output)).unwrap();
+        assert_eq!(record.net_route.lines().count(), 2);
+        assert!(
+            record
+                .net_route
+                .lines()
+                .nth(1)
+                .unwrap()
+                .starts_with("eth0 ")
+        );
+        let mut sampler = SystemSampler::new();
+        record.apply_to(&mut sampler).unwrap();
+        assert_eq!(sampler.stats.memory_used, 600 * 1024);
+    }
+
+    #[test]
+    fn the_script_makes_df_output_independent_of_the_login_locale() {
+        let output = script_fixture(
+            "Iface Destination Gateway Flags\n",
+            "if [ \"$LC_ALL\" != C ]; then printf '\\377\\n'; exit 1; fi\nprintf 'Filesystem 1024-blocks Used Available Capacity Mounted on\\n/dev/sda1 100 25 75 25%% /\\n'",
+            b"df\n",
+        );
+        let record = read_record(&mut Cursor::new(output)).expect("ASCII df header");
+        let mut sampler = SystemSampler::new();
+        record.apply_to(&mut sampler).unwrap();
+        assert_eq!(sampler.stats.disk_total, 100 * 1024);
+    }
+
+    #[test]
+    fn an_empty_requested_df_makes_the_previous_disk_reading_unavailable() {
+        let mut sampler = SystemSampler::new();
+        for text in [SNAPSHOT.to_owned(), SNAPSHOT.replace(DF_SECTION, "@df\n")] {
+            read_record(&mut Cursor::new(text))
+                .unwrap()
+                .apply_to(&mut sampler)
+                .unwrap();
+        }
+        assert_eq!((sampler.stats.disk_used, sampler.stats.disk_total), (0, 0));
+        assert_eq!(sampler.stats.memory_used, 600 * 1024);
+    }
+
+    #[test]
+    fn disk_refreshes_distinguish_skips_failures_and_recovery_on_the_wire() {
+        let output = script_fixture(
+            "Iface Destination Gateway Flags\n",
+            r#"count=0
+if [ -f "$0.count" ]; then read -r count < "$0.count"; fi
+count=$((count + 1))
+printf '%s\n' "$count" > "$0.count"
+printf 'Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/sda1 100 25 75 25%% /\n'
+if [ "$count" -eq 2 ]; then printf 'unterminated partial output'; exit 1; fi"#,
+            b"df\n\ndf\n\ndf\n",
+        );
+        let mut reader = Cursor::new(output);
+        let mut sampler = SystemSampler::new();
+        for (requested, total) in [
+            (true, 100 * 1024),
+            (false, 100 * 1024),
+            (true, 0),
+            (false, 0),
+            (true, 100 * 1024),
+        ] {
+            let record = read_record(&mut reader).unwrap();
+            assert_eq!(record.df.is_some(), requested);
+            record.apply_to(&mut sampler).unwrap();
+            assert_eq!(sampler.stats.disk_total, total);
+            assert_eq!(sampler.stats.memory_total, 1000 * 1024);
+        }
+    }
+
+    #[test]
+    fn route_filter_preserves_active_flag_variants_and_no_default_fallback() {
+        for flags in ["0001", "0003", "0005", "000B", "FFFF"] {
+            let output = script_fixture(
+                &format!(
+                    "Iface Destination Gateway Flags\ndown0 00000000 00000000 0002\neth0 00000000 0100007F {flags}\neth1 00000000 0100007F 0003\n"
+                ),
+                "exit 99",
+                b"\n",
+            );
+            let record = read_record(&mut Cursor::new(output)).unwrap();
+            assert_eq!(
+                record.net_route,
+                format!("Iface Destination Gateway Flags\neth0 00000000 0100007F {flags}\n")
+            );
+        }
+        let output = script_fixture(
+            "Iface Destination Gateway Flags\neth1 01000000 00000000 0001\n",
+            "exit 99",
+            b"\n\n",
+        );
+        let mut reader = Cursor::new(output);
+        let mut sampler = SystemSampler::new();
+        for index in 0..2 {
+            let mut record = read_record(&mut reader).unwrap();
+            assert_eq!(record.net_route, "Iface Destination Gateway Flags\n");
+            // The fixture emits both records with the same fixed uptime.
+            // Advance its clock so the fallback's counters can yield a rate.
+            record.uptime = format!("{} 2000.00\n", 1234 + index);
+            record.apply_to(&mut sampler).unwrap();
+        }
+        assert_eq!(sampler.stats.network_rx_per_sec, Some(0.0));
+    }
+
+    #[test]
+    fn a_stalled_ui_keeps_only_the_latest_sample_and_current_connection_state() {
+        let (sender, updates) = latest_updates("fixture".into());
+        for value in 0..10_000 {
+            sender.publish(RemoteUpdate::Sample(Box::new(SystemStats {
+                memory_used: value,
+                cores: vec![value as f64; 192],
+                cpu_history: std::iter::repeat_n(value as f64, 240).collect(),
+                ..SystemStats::default()
+            })));
+        }
+        sender.publish(RemoteUpdate::Status(RemoteStatus::Failed("offline".into())));
+        sender.publish(RemoteUpdate::Status(RemoteStatus::Connecting));
+        let latest = updates.try_take().unwrap();
+        assert!(latest.has_data());
+        assert_eq!(latest.stats.memory_used, 9_999);
+        assert_eq!(latest.stats.cores, vec![9_999.0; 192]);
+        assert_eq!(latest.stats.cpu_history.len(), 240);
+        assert_eq!(latest.stats.error.as_deref(), Some("offline"));
+        assert_eq!(latest.status, RemoteStatus::Connecting);
+        assert!(
+            updates.try_take().is_none(),
+            "obsolete frames must not queue"
+        );
+
+        sender.publish(RemoteUpdate::Sample(Box::new(SystemStats {
+            memory_used: 10_000,
+            ..SystemStats::default()
+        })));
+        let recovered = updates.try_take().unwrap();
+        assert_eq!(recovered.status, RemoteStatus::Live);
+        assert_eq!(recovered.stats.memory_used, 10_000);
+        assert!(recovered.stats.error.is_none());
+        assert!(updates.try_take().is_none());
+
+        sender.publish(RemoteUpdate::Status(RemoteStatus::Failed(
+            "offline again".into(),
+        )));
+        let failed = updates.try_take().unwrap();
+        assert_eq!(failed.stats.memory_used, 10_000);
+        assert_eq!(failed.status, RemoteStatus::Failed("offline again".into()));
+        assert!(updates.try_take().is_none());
+    }
+
     fn run_session(
         options: &RemoteOptions,
         failures: &mut u32,
         timeout: Duration,
     ) -> (Result<(), String>, Vec<SystemStats>) {
-        let (sender, updates) = mpsc::channel();
+        let (sender, updates) = latest_updates(options.label.clone());
         let slot = Mutex::new(None);
         let result = session(
             options,
@@ -714,11 +1006,10 @@ mod tests {
             "session must clear its owned Child"
         );
         let samples = updates
-            .try_iter()
-            .filter_map(|update| match update {
-                RemoteUpdate::Sample(stats) => Some(*stats),
-                _ => None,
-            })
+            .try_take()
+            .filter(|view| view.received_sample)
+            .map(|view| view.stats)
+            .into_iter()
             .collect();
         (result, samples)
     }
@@ -775,9 +1066,11 @@ mod tests {
         assert_eq!(sampler.stats.memory_used, 600 * 1024);
         assert_eq!(sampler.stats.load, "0.50  0.40  0.30");
         assert_eq!(
-            record.df,
-            "Filesystem 1024-blocks Used Available Capacity Mounted on\n\
+            record.df.as_deref(),
+            Some(
+                "Filesystem 1024-blocks Used Available Capacity Mounted on\n\
 /dev/sda1 52428800 12582912 39845888 24% /\n"
+            )
         );
         assert_eq!(sampler.stats.disk_used, 12_582_912 * 1024);
         assert_eq!(sampler.stats.disk_total, 52_428_800 * 1024);
@@ -931,27 +1224,32 @@ mod tests {
     fn a_stalled_session_fails_and_the_worker_reconnects() {
         let (directory, options) = fake_ssh("IFS= read -r request\nexec sleep 30");
         let mut handle = spawn_with_timeout(options, Duration::from_millis(40));
-        assert!(matches!(
-            handle.updates.recv_timeout(Duration::from_secs(2)),
-            Ok(RemoteUpdate::Status(RemoteStatus::Connecting))
-        ));
-        match handle
-            .updates
-            .recv_timeout(Duration::from_secs(2))
-            .expect("timeout failure")
-        {
-            RemoteUpdate::Status(RemoteStatus::Failed(message)) => {
-                assert!(message.contains("采样超时"))
+        let first_pid = loop {
+            let view = handle
+                .updates
+                .recv_timeout(Duration::from_secs(2))
+                .expect("timeout failure");
+            if let RemoteStatus::Failed(message) = view.status {
+                assert!(message.contains("采样超时"));
+                break fs::read_to_string(directory.path().join("pid")).unwrap();
             }
-            _ => panic!("stalled sampling must report failure"),
-        }
+        };
         assert_reaped(&directory);
-        assert!(matches!(
-            handle.updates.recv_timeout(Duration::from_secs(3)),
-            Ok(RemoteUpdate::Status(RemoteStatus::Connecting))
-        ));
+        // Connecting is transient and may be coalesced. A different child
+        // reaching the same timeout proves that the worker really reconnected.
+        loop {
+            let view = handle
+                .updates
+                .recv_timeout(Duration::from_secs(3))
+                .expect("reconnect");
+            if matches!(view.status, RemoteStatus::Failed(_))
+                && fs::read_to_string(directory.path().join("pid")).unwrap() != first_pid
+            {
+                break;
+            }
+        }
         let child = Arc::clone(&handle.child);
-        let (_unused_sender, replacement) = mpsc::channel();
+        let (_unused_sender, replacement) = latest_updates("fixture".into());
         let updates = std::mem::replace(&mut handle.updates, replacement);
         drop(handle);
         // Ignore a status already queued before Drop; disconnection confirms
@@ -969,7 +1267,7 @@ mod tests {
     #[test]
     fn stopping_before_child_registration_still_reaps_the_spawned_child() {
         let (directory, options) = fake_ssh("exec sleep 30");
-        let (sender, _updates) = mpsc::channel();
+        let (sender, _updates) = latest_updates("fixture".into());
         let child = Mutex::new(None);
         let stop = AtomicBool::new(true);
         assert!(
@@ -995,7 +1293,7 @@ mod tests {
         let owned_child = Command::new("sh").args(["-c", "exit 0"]).spawn().unwrap();
         let child = Arc::new(Mutex::new(Some(owned_child)));
         let stop = Arc::new(AtomicBool::new(false));
-        let (_sender, updates) = mpsc::channel();
+        let (_sender, updates) = latest_updates("fixture".into());
         let handle = RemoteHandle {
             updates,
             child: Arc::clone(&child),
@@ -1150,20 +1448,17 @@ mod tests {
         options.interval = Duration::from_secs(30);
         let handle = spawn(options);
         loop {
-            match handle
+            let latest = handle
                 .updates
                 .recv_timeout(Duration::from_secs(3))
-                .expect("local shell snapshot")
-            {
-                RemoteUpdate::Sample(stats) => {
-                    assert!(stats.memory_total > 0);
-                    assert_eq!(stats.cpu, None);
-                    break;
-                }
-                RemoteUpdate::Status(RemoteStatus::Failed(message)) => {
-                    panic!("POSIX shell failed: {message}")
-                }
-                _ => {}
+                .expect("local shell snapshot");
+            if let RemoteStatus::Failed(message) = latest.status {
+                panic!("POSIX shell failed: {message}");
+            }
+            if latest.has_data() {
+                assert!(latest.stats.memory_total > 0);
+                assert_eq!(latest.stats.cpu, None);
+                break;
             }
         }
         drop(handle);
