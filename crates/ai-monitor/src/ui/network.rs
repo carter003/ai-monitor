@@ -9,20 +9,29 @@ fn latency(value: Option<Duration>) -> String {
         .unwrap_or_else(|| "—".into())
 }
 
-pub(super) fn lines(state: &NetworkState, width: u16, now: Instant) -> Vec<Line<'static>> {
-    let mut rows = vec![];
-    let width = width as usize;
-    if width >= 24 {
-        rows.push(Line::styled(
-            if width >= 36 {
-                "              建连    响应   连通率"
-            } else {
-                "   建连    响应   连通率"
-            },
-            Style::default().fg(MUTED),
-        ));
+/// Pad `text` to `width` display columns, never truncating it.
+fn fit(text: &str, width: usize, right: bool) -> String {
+    let pad = " ".repeat(width.saturating_sub(columns(text)));
+    if right {
+        format!("{pad}{text}")
+    } else {
+        format!("{text}{pad}")
     }
+}
+
+/// Render the route panel as `(header, blocks, footer)`.
+///
+/// `blocks[i]` holds route `i`'s data row plus its optional diagnostic note.
+fn parts(
+    state: &NetworkState,
+    width: u16,
+    now: Instant,
+) -> (Vec<Line<'static>>, Vec<Vec<Line<'static>>>, Vec<Line<'static>>) {
+    let width = width as usize;
+    // Column contents and colors first: the layout needs every route's width.
+    let mut cells = vec![];
     for (index, (name, _)) in ROUTES.iter().enumerate() {
+        let name = *name;
         let route = &state.routes[index];
         let probe = route.current.as_ref();
         let rate = route.rate(now);
@@ -38,59 +47,165 @@ pub(super) fn lines(state: &NetworkState, width: u16, now: Instant) -> Vec<Line<
             }
             _ => GREEN,
         };
-        let style = Style::default().fg(color);
         let connect = latency(probe.and_then(|p| p.connect));
         let response = latency(probe.and_then(|p| p.response));
         let rate = rate
             .map(|v| format!("{v:.1}%"))
             .unwrap_or_else(|| "采样中".into());
-        let values = format!(
-            "{connect:>6} {response:>7} {}{rate}",
-            " ".repeat(7usize.saturating_sub(columns(&rate)))
-        );
-        if width >= 36 {
-            rows.push(Line::styled(format!("{name:<12}{values}"), style));
-        } else if width >= 24 {
-            rows.push(Line::styled(name.to_string(), style));
-            rows.push(Line::styled(values, style));
+        cells.push((name, connect, response, rate, Style::default().fg(color)));
+    }
+    let max_columns = |pick: fn(&(&str, String, String, String, Style)) -> usize| {
+        cells.iter().map(pick).max().unwrap_or(0)
+    };
+    let c0 = max_columns(|c| columns(c.0));
+    let c1 = max_columns(|c| columns(&c.1)).max(4);
+    let c2 = max_columns(|c| columns(&c.2)).max(4);
+    let c3 = max_columns(|c| columns(&c.3)).max(6);
+    let aligned = width >= 36 && width >= c0 + c1 + c2 + c3 + 3;
+    let (gap0, gap1, gap2) = if aligned {
+        let free = width - (c0 + c1 + c2 + c3);
+        (
+            " ".repeat(free / 3 + usize::from(free % 3 > 0)),
+            " ".repeat(free / 3 + usize::from(free % 3 > 1)),
+            " ".repeat(free / 3),
+        )
+    } else {
+        (String::new(), String::new(), String::new())
+    };
+
+    let mut header = vec![];
+    if width >= 24 {
+        header.push(Line::styled(
+            if aligned {
+                format!(
+                    "{}{gap0}{}{gap1}{}{gap2}{}",
+                    fit("", c0, false),
+                    fit("建连", c1, true),
+                    fit("响应", c2, true),
+                    fit("连通率", c3, true),
+                )
+            } else if width >= 36 {
+                "              建连    响应   连通率".into()
+            } else {
+                "   建连    响应   连通率".into()
+            },
+            Style::default().fg(MUTED),
+        ));
+    }
+
+    let mut blocks = vec![];
+    for (index, (name, connect, response, rate, style)) in cells.into_iter().enumerate() {
+        let mut block = vec![];
+        if aligned {
+            block.push(Line::styled(
+                format!(
+                    "{}{gap0}{}{gap1}{}{gap2}{}",
+                    fit(name, c0, false),
+                    fit(&connect, c1, true),
+                    fit(&response, c2, true),
+                    fit(&rate, c3, true),
+                ),
+                style,
+            ));
         } else {
-            rows.push(Line::styled(truncate(name, width), style));
-            for (label, value) in [("建连", connect), ("响应", response), ("连通率", rate)] {
-                let text = format!("{label} {value}");
-                if columns(&text) <= width {
-                    rows.push(Line::styled(text, style));
-                } else {
-                    rows.push(Line::styled(truncate(label, width), style));
-                    // Never turn a clipped numeric reading into a different number.
-                    rows.push(Line::styled(
-                        if columns(&value) <= width {
-                            value
-                        } else {
-                            "—".into()
-                        },
-                        style,
-                    ));
+            let values = format!(
+                "{connect:>6} {response:>7} {}{rate}",
+                " ".repeat(7usize.saturating_sub(columns(&rate)))
+            );
+            if width >= 36 {
+                block.push(Line::styled(format!("{name:<12}{values}"), style));
+            } else if width >= 24 {
+                block.push(Line::styled(name.to_string(), style));
+                block.push(Line::styled(values, style));
+            } else {
+                block.push(Line::styled(truncate(name, width), style));
+                for (label, value) in [("建连", connect), ("响应", response), ("连通率", rate)] {
+                    let text = format!("{label} {value}");
+                    if columns(&text) <= width {
+                        block.push(Line::styled(text, style));
+                    } else {
+                        block.push(Line::styled(truncate(label, width), style));
+                        // Never turn a clipped numeric reading into a different number.
+                        block.push(Line::styled(
+                            if columns(&value) <= width {
+                                value
+                            } else {
+                                "—".into()
+                            },
+                            style,
+                        ));
+                    }
                 }
             }
         }
-        if let Some(note) = probe.and_then(|p| p.note.as_deref()) {
-            rows.push(Line::styled(truncate(note, width), style));
+        if let Some(note) = state
+            .routes[index]
+            .current
+            .as_ref()
+            .and_then(|p| p.note.as_deref())
+        {
+            block.push(Line::styled(truncate(note, width), style));
         }
+        blocks.push(block);
     }
-    let footer = format!("每{}秒探测 · 连通率近5分钟", state.interval.as_secs());
-    if columns(&footer) <= width {
-        rows.push(Line::styled(footer, Style::default().fg(MUTED)));
+
+    let footer_text = format!("每{}秒探测 · 连通率近5分钟", state.interval.as_secs());
+    let footer = if columns(&footer_text) <= width {
+        vec![Line::styled(footer_text, Style::default().fg(MUTED))]
     } else {
-        for text in [
+        [
             format!("每{}秒探测", state.interval.as_secs()),
             "连通率近5分钟".into(),
-        ] {
-            rows.push(Line::styled(
-                truncate(&text, width),
-                Style::default().fg(MUTED),
-            ));
-        }
+        ]
+        .into_iter()
+        .map(|text| Line::styled(truncate(&text, width), Style::default().fg(MUTED)))
+        .collect()
+    };
+    (header, blocks, footer)
+}
+
+pub(super) fn lines(state: &NetworkState, width: u16, now: Instant) -> Vec<Line<'static>> {
+    let (header, blocks, footer) = parts(state, width, now);
+    let mut rows = header;
+    rows.extend(blocks.into_iter().flatten());
+    rows.extend(footer);
+    rows
+}
+
+/// Spread the routes over `height` rows: routes keep their order, adjacent
+/// routes are split by a full-width rule, and the footer stays on the last row.
+pub(super) fn fitted_lines(
+    state: &NetworkState,
+    width: u16,
+    height: u16,
+    now: Instant,
+) -> Vec<Line<'static>> {
+    let (header, blocks, footer) = parts(state, width, now);
+    let content = header.len() + blocks.iter().map(Vec::len).sum::<usize>() + footer.len();
+    let separators = blocks.len().saturating_sub(1);
+    let gaps = blocks.len() + 1;
+    let with_separators = height as usize >= content + separators;
+    let required = content + if with_separators { separators } else { 0 };
+    if (height as usize) < required {
+        return lines(state, width, now);
     }
+    let extra = height as usize - required;
+    let (base, rem) = (extra / gaps, extra % gaps);
+    let blank = |index: usize| (0..base + usize::from(index < rem)).map(|_| Line::raw(""));
+    let rule = || Line::styled("─".repeat(width as usize), Style::default().fg(MUTED));
+    let mut rows = header;
+    rows.extend(blank(0));
+    for (index, block) in blocks.iter().enumerate() {
+        if index > 0 {
+            if with_separators {
+                rows.push(rule());
+            }
+            rows.extend(blank(index));
+        }
+        rows.extend(block.iter().cloned());
+    }
+    rows.extend(blank(blocks.len()));
+    rows.extend(footer);
     rows
 }
 
@@ -288,5 +403,65 @@ mod tests {
         assert_eq!(rows[1].style.fg, Some(RED));
         assert!(rows.iter().any(|r| r.to_string().contains("TLS失败")));
         assert_eq!(rows[3].style.fg, Some(AMBER));
+    }
+    #[test]
+    fn fitted_layout_spreads_routes_and_aligns_columns() {
+        let now = Instant::now();
+        let rows = fitted_lines(&sample(), 36, 18, now);
+        assert_eq!(rows.len(), 18);
+        let rules: Vec<_> = rows
+            .iter()
+            .filter(|row| row.to_string().starts_with('─'))
+            .collect();
+        assert_eq!(rules.len(), 3);
+        for rule in &rules {
+            assert_eq!(rule.to_string(), "─".repeat(36));
+            assert_eq!(rule.style.fg, Some(MUTED));
+        }
+        let header_text = rows[0].to_string();
+        for label in ["建连", "响应", "连通率"] {
+            assert!(header_text.contains(label), "{header_text:?}");
+        }
+        assert!(rows[17].to_string().contains("每10秒探测 · 连通率近5分钟"));
+        let ends = |row: &Line<'_>, needles: [&str; 3]| {
+            needles.map(|needle| {
+                let text = row.to_string();
+                let index = text.find(needle).expect("column present");
+                columns(&text[..index]) + columns(needle)
+            })
+        };
+        // Right-aligned columns: every route ends each column on the header's column.
+        let header = ends(&rows[0], ["建连", "响应", "连通率"]);
+        for (index, row) in [3, 7, 11, 15].into_iter().map(|i| &rows[i]).enumerate() {
+            let name = ROUTES[index].0;
+            assert!(row.to_string().starts_with(name), "{row:?}");
+            assert_eq!(row.width(), 36, "{row:?}");
+            assert_eq!(ends(row, ["1220ms", "4580ms", "100.0%"]), header);
+        }
+        assert_eq!(rows[0].width(), 36);
+    }
+    #[test]
+    fn fitted_layout_drops_separators_then_falls_back_to_compact() {
+        let now = Instant::now();
+        let count_rules = |rows: &[Line<'_>]| {
+            rows.iter()
+                .filter(|row| row.to_string().starts_with('─'))
+                .count()
+        };
+        let rows = fitted_lines(&sample(), 36, 9, now);
+        assert_eq!(rows.len(), 9);
+        assert_eq!(count_rules(&rows), 3);
+        let rows = fitted_lines(&sample(), 36, 8, now);
+        assert_eq!(rows.len(), 8);
+        assert_eq!(count_rules(&rows), 0);
+        let rows = fitted_lines(&sample(), 36, 6, now);
+        let compact = lines(&sample(), 36, now);
+        assert_eq!(rows.len(), compact.len());
+        for (row, expected) in rows.iter().zip(&compact) {
+            assert_eq!(row.to_string(), expected.to_string());
+            assert_eq!(row.style.fg, expected.style.fg);
+        }
+        let _ = fitted_lines(&sample(), 36, 1, now);
+        let _ = fitted_lines(&sample(), 36, 0, now);
     }
 }

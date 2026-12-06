@@ -139,7 +139,12 @@ pub fn draw(
     if let Some(area) = network_area {
         let inner = panel(frame, area, " AI 线路 ");
         frame.render_widget(
-            Paragraph::new(network::lines(network, inner.width, network_now)),
+            Paragraph::new(network::fitted_lines(
+                network,
+                inner.width,
+                inner.height,
+                network_now,
+            )),
             inner,
         );
     }
@@ -318,12 +323,14 @@ fn bottom_rects(
 const MIN_TOKEN_HEIGHT: u16 = 3;
 /// Minimum lower region for quotas and a scrolling route fallback.
 const MIN_BOTTOM_HEIGHT: u16 = 8;
-/// Inner width 36: one row per route.
-const NETWORK_WIDE: u16 = 38;
+/// Inner width 38: one aligned row per route.
+const NETWORK_WIDE: u16 = 40;
 /// Inner width 28: two rows per route.
 const NETWORK_NARROW: u16 = 30;
-/// Inner width 36, where `quota::Columns` draws progress bars.
-const QUOTA_BAR_WIDTH: u16 = 38;
+/// Outer width 31: the route panel keeps its aligned rows at 120 columns.
+/// `quota::Columns` needs inner 34 for progress bars, so the quota side loses
+/// them while it is this narrow.
+const QUOTA_BAR_WIDTH: u16 = 31;
 /// Inner width 24: label, remaining and time to reset.
 const QUOTA_MIN_WIDTH: u16 = 26;
 const QUOTA_MIN_HEIGHT: u16 = 8;
