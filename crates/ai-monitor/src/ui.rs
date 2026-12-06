@@ -141,7 +141,11 @@ pub fn draw(
     if let Some(area) = trend_area {
         let inner = panel(frame, area, " Token 趋势 · 最近24小时 ");
         frame.render_widget(
-            Paragraph::new(usage_chart::lines(usage, inner.width, inner.height as usize)),
+            Paragraph::new(usage_chart::lines(
+                usage,
+                inner.width,
+                inner.height as usize,
+            )),
             inner,
         );
     }
@@ -164,7 +168,11 @@ pub fn draw(
                     "Token 趋势 · 最近24小时",
                     Style::default().fg(CYAN),
                 ));
-                rows.extend(usage_chart::lines(usage, inner.width, usize::MAX));
+                rows.extend(usage_chart::lines(
+                    usage,
+                    inner.width,
+                    (inner.height as usize).clamp(1, FALLBACK_TREND_HEIGHT),
+                ));
                 rows.push(Line::raw(""));
             }
             if network.enabled && network_area.is_none() {
@@ -394,10 +402,13 @@ fn bottom_rects(
 const MIN_TOKEN_HEIGHT: u16 = 3;
 /// Minimum lower region for quotas and a scrolling route fallback.
 const MIN_BOTTOM_HEIGHT: u16 = 8;
-/// Borders plus at least one chart row.
-const MIN_TREND_HEIGHT: u16 = 3;
-/// Inner width 42: two compact routes share each row.
-const NETWORK_WIDE: u16 = 44;
+/// Borders plus peak, axis and labels.
+const MIN_TREND_HEIGHT: u16 = 5;
+/// Compact plot used when the trend shares the quota list's scroll.
+const FALLBACK_TREND_HEIGHT: usize = 8;
+/// Inner width 43: two equal columns share a divider; one extra column
+/// keeps `连 1220ms 响 4580ms` on one row after gutters.
+const NETWORK_WIDE: u16 = 45;
 /// Inner width 28: two rows per route in the scrolling fallback.
 const NETWORK_NARROW: u16 = 30;
 /// Outer width 27: quotas give four columns to the split AI side; inner 25
@@ -414,7 +425,10 @@ const MIN_REMOTE_NOTICE_HEIGHT: u16 = 3;
 const MIN_LOCAL_HEIGHT: u16 = resources::MIN_LOCAL_HEIGHT;
 
 fn sidebar_width(width: u16) -> u16 {
-    (width * 2 / 5).clamp(28, 48).min(width / 2).saturating_sub(4)
+    (width * 2 / 5)
+        .clamp(28, 48)
+        .min(width / 2)
+        .saturating_sub(4)
 }
 fn panel(frame: &mut Frame, area: Rect, title: &str) -> Rect {
     let block = Block::default()

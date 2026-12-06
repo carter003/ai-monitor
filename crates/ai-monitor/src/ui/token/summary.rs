@@ -125,8 +125,8 @@ fn metrics_row(
             });
         }
     }
-    let used: usize = widths.iter().sum::<usize>()
-        + columns(separator.text) * items.len().saturating_sub(1);
+    let used: usize =
+        widths.iter().sum::<usize>() + columns(separator.text) * items.len().saturating_sub(1);
     if let Some(rest) = width.checked_sub(used)
         && rest > 0
     {
@@ -153,8 +153,8 @@ pub(super) fn lines(usage: &UsageStats, width: usize) -> Vec<Line<'static>> {
     // Prefer one pair of rows for all five periods, widest separator first.
     for separator in [RULE, WIDE, NARROW] {
         let widths: Vec<usize> = totals.iter().map(cell_width).collect();
-        let used = widths.iter().sum::<usize>()
-            + columns(separator.text) * totals.len().saturating_sub(1);
+        let used =
+            widths.iter().sum::<usize>() + columns(separator.text) * totals.len().saturating_sub(1);
         if used <= width {
             return vec![
                 metrics_row(&totals, &widths, false, separator, width),

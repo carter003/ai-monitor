@@ -52,8 +52,14 @@ fn a_wide_pane_puts_money_below_the_periods_in_the_same_columns() {
     }
     assert!(!periods.contains('╭'), "{periods}");
     assert!(money.trim_start().starts_with("$146.3"), "{money}");
-    assert_eq!(positions(&periods, "1.0B")[0], positions(&money, "$146.3")[0]);
-    assert_eq!(positions(&periods, "4.2B")[0], positions(&money, "$548.8")[0]);
+    assert_eq!(
+        positions(&periods, "1.0B")[0],
+        positions(&money, "$146.3")[0]
+    );
+    assert_eq!(
+        positions(&periods, "4.2B")[0],
+        positions(&money, "$548.8")[0]
+    );
     assert_eq!(money.matches("$548.8").count(), 3, "{money}");
     assert!(!rendered.contains("历史累计"), "{rendered}");
 }
@@ -69,8 +75,14 @@ fn a_narrow_pane_still_prints_money_under_each_period() {
         assert_eq!(periods.matches(label).count(), 1, "{periods}");
         assert!(!money.contains(label), "{money}");
     }
-    assert!(periods.contains("1.0B") && periods.contains("4.2B"), "{periods}");
-    assert!(money.contains("$146.3") && money.contains("$548.8"), "{money}");
+    assert!(
+        periods.contains("1.0B") && periods.contains("4.2B"),
+        "{periods}"
+    );
+    assert!(
+        money.contains("$146.3") && money.contains("$548.8"),
+        "{money}"
+    );
 }
 
 #[test]

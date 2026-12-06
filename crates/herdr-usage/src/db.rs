@@ -369,6 +369,26 @@ mod tests {
     }
 
     #[test]
+    fn hy4_flash_channels_share_one_canonical_alias() {
+        let connection = memory();
+        for raw in [
+            "hy4-flash",
+            "hy4-flash-free",
+            "hy4flash-free",
+            "hy4free",
+        ] {
+            let canonical: Option<String> = connection
+                .query_row(
+                    "SELECT model_id FROM model_alias WHERE raw_model = ?1",
+                    [raw],
+                    |row| row.get(0),
+                )
+                .expect("seeded alias");
+            assert_eq!(canonical.as_deref(), Some("tencent/hy4-flash"), "{raw}");
+        }
+    }
+
+    #[test]
     fn replaying_a_batch_is_absorbed_by_the_primary_key() {
         let mut connection = memory();
         let batch = [

@@ -73,7 +73,7 @@ token 面板按行预算裁剪、不滚动：它只占自己实际需要的行�
 sh install.sh
 ```
 
-安装到 `~/.local/bin/ai-monitor`，之后直接执行 `ai-monitor`。安装脚本不会修改 shell 配置、AI 客户端配置或 Herdr 配置。也可以不安装，直接运行 `./target/release/ai-monitor`。
+安装到 `~/.local/bin/ai-monitor`，之后直接执行 `ai-monitor`。安装脚本不会修改 shell 配置、AI 客户端配置或 Herdr 配置。也可以不安装，直接运行工作区根目录的 `target/release/ai-monitor`。
 
 源码编译需要 Rust 1.88+：
 

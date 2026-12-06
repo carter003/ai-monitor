@@ -1,6 +1,9 @@
 use super::{AMBER, GREEN, MUTED, RED, columns, truncate};
 use crate::network::{NetworkState, ROUTES};
-use ratatui::{style::Style, text::{Line, Span}};
+use ratatui::{
+    style::Style,
+    text::{Line, Span},
+};
 use std::time::{Duration, Instant};
 
 fn latency(value: Option<Duration>) -> String {
@@ -27,6 +30,17 @@ struct Cell {
     rate: String,
     note: Option<String>,
     style: Style,
+    connect_style: Style,
+}
+
+/// Connect latency: ≤200ms green, 201–500ms amber, >500ms red.
+fn connect_style(connect: Option<Duration>, cell: Style) -> Style {
+    match connect.map(|value| value.as_millis()) {
+        Some(ms) if ms <= 200 => Style::default().fg(GREEN),
+        Some(ms) if ms <= 500 => Style::default().fg(AMBER),
+        Some(_) => Style::default().fg(RED),
+        None => cell,
+    }
 }
 
 fn cells(state: &NetworkState, now: Instant) -> Vec<Cell> {
@@ -49,6 +63,7 @@ fn cells(state: &NetworkState, now: Instant) -> Vec<Cell> {
                 }
                 _ => GREEN,
             };
+            let style = Style::default().fg(color);
             Cell {
                 name,
                 connect: latency(probe.and_then(|p| p.connect)),
@@ -57,7 +72,8 @@ fn cells(state: &NetworkState, now: Instant) -> Vec<Cell> {
                     .map(|v| format!("{v:.1}%"))
                     .unwrap_or_else(|| "采样中".into()),
                 note: probe.and_then(|p| p.note.clone()),
-                style: Style::default().fg(color),
+                style,
+                connect_style: connect_style(probe.and_then(|p| p.connect), style),
             }
         })
         .collect()
@@ -139,36 +155,62 @@ fn parts(
         rate,
         note,
         style,
+        connect_style,
     } in cells
     {
         let mut block = vec![];
         if aligned {
-            block.push(Line::styled(
-                format!(
-                    "{}{gap0}{}{gap1}{}{gap2}{}",
-                    fit(name, c0, false),
-                    fit(&connect, c1, true),
-                    fit(&response, c2, true),
-                    fit(&rate, c3, true),
-                ),
-                style,
-            ));
+            block.push(
+                Line::from(vec![
+                    Span::styled(fit(name, c0, false), style),
+                    Span::raw(gap0.clone()),
+                    Span::styled(fit(&connect, c1, true), connect_style),
+                    Span::raw(gap1.clone()),
+                    Span::styled(fit(&response, c2, true), style),
+                    Span::raw(gap2.clone()),
+                    Span::styled(fit(&rate, c3, true), style),
+                ])
+                .style(style),
+            );
         } else {
-            let values = format!(
-                "{connect:>6} {response:>7} {}{rate}",
+            let values_tail = format!(
+                " {response:>7} {}{rate}",
                 " ".repeat(7usize.saturating_sub(columns(&rate)))
             );
             if width >= 36 {
-                block.push(Line::styled(format!("{name:<12}{values}"), style));
+                block.push(
+                    Line::from(vec![
+                        Span::styled(format!("{name:<12}"), style),
+                        Span::styled(format!("{connect:>6}"), connect_style),
+                        Span::styled(values_tail, style),
+                    ])
+                    .style(style),
+                );
             } else if width >= 24 {
                 block.push(Line::styled(name.to_string(), style));
-                block.push(Line::styled(values, style));
+                block.push(
+                    Line::from(vec![
+                        Span::styled(format!("{connect:>6}"), connect_style),
+                        Span::styled(values_tail, style),
+                    ])
+                    .style(style),
+                );
             } else {
                 block.push(Line::styled(truncate(name, width), style));
-                for (label, value) in [("建连", connect), ("响应", response), ("连通率", rate)] {
+                for (label, value, value_style) in [
+                    ("建连", connect, connect_style),
+                    ("响应", response, style),
+                    ("连通率", rate, style),
+                ] {
                     let text = format!("{label} {value}");
                     if columns(&text) <= width {
-                        block.push(Line::styled(text, style));
+                        block.push(
+                            Line::from(vec![
+                                Span::styled(format!("{label} "), style),
+                                Span::styled(value, value_style),
+                            ])
+                            .style(style),
+                        );
                     } else {
                         block.push(Line::styled(truncate(label, width), style));
                         // Never turn a clipped numeric reading into a different number.
@@ -178,7 +220,7 @@ fn parts(
                             } else {
                                 "—".into()
                             },
-                            style,
+                            value_style,
                         ));
                     }
                 }
@@ -209,71 +251,125 @@ pub(super) fn grid_lines(state: &NetworkState, width: u16, now: Instant) -> Vec<
     }
     let cells = cells(state, now);
     let ws = width as usize;
-    // One column for the vertical rule; split the rest between the two cells.
-    let left = (ws - 1) / 2;
-    let right = ws - 1 - left;
+    // One column for the vertical rule; the rest splits between two cells,
+    // each with one column of padding on either side of the text.
+    let gutter = 1usize;
+    let left_col = (ws - 1) / 2;
+    let right_col = ws - 1 - left_col;
+    let left_inner = left_col.saturating_sub(2 * gutter);
+    let right_inner = right_col.saturating_sub(2 * gutter);
+    let muted = Style::default().fg(MUTED);
 
-    let block = |cell: &Cell, col: usize| {
+    let block = |cell: &Cell, col_width: usize| {
         let mut rows = Vec::new();
-        let heading = if col <= 6 {
-            truncate(cell.name, col)
+        let name_width = columns(cell.name);
+        let rate_width = columns(&cell.rate);
+        // Keep the rate unclipped. When the name and rate cannot share the
+        // column with a gap, put the rate on the next row.
+        if rate_width <= col_width && name_width + 1 + rate_width <= col_width {
+            rows.push(Line::styled(
+                format!(
+                    "{}{}",
+                    fit(cell.name, col_width - rate_width, false),
+                    cell.rate
+                ),
+                cell.style,
+            ));
         } else {
-            format!(
-                "{}{}",
-                fit(cell.name, col - 6, false),
-                fit(&cell.rate, 6, true)
-            )
-        };
-        rows.push(Line::styled(heading, cell.style));
-        // Short labels keep both readings on one compact row.
-        let values = format!("连 {} 响 {}", cell.connect, cell.response);
-        if columns(&values) <= col {
-            rows.push(Line::styled(values, cell.style));
+            rows.push(Line::styled(
+                if name_width <= col_width {
+                    cell.name.to_string()
+                } else {
+                    truncate(cell.name, col_width)
+                },
+                cell.style,
+            ));
+            if !cell.rate.is_empty() {
+                rows.push(Line::styled(
+                    if rate_width <= col_width {
+                        fit(&cell.rate, col_width, true)
+                    } else {
+                        cell.rate.clone()
+                    },
+                    cell.style,
+                ));
+            }
+        }
+        let together = format!("连 {} 响 {}", cell.connect, cell.response);
+        if columns(&together) <= col_width {
+            rows.push(
+                Line::from(vec![
+                    Span::styled("连 ".to_string(), cell.style),
+                    Span::styled(cell.connect.clone(), cell.connect_style),
+                    Span::styled(" 响 ".to_string(), cell.style),
+                    Span::styled(cell.response.clone(), cell.style),
+                ])
+                .style(cell.style),
+            );
         } else {
-            rows.push(Line::styled(format!("连 {}", cell.connect), cell.style));
+            rows.push(
+                Line::from(vec![
+                    Span::styled("连 ".to_string(), cell.style),
+                    Span::styled(cell.connect.clone(), cell.connect_style),
+                ])
+                .style(cell.style),
+            );
             rows.push(Line::styled(format!("响 {}", cell.response), cell.style));
         }
         if let Some(note) = &cell.note {
-            rows.push(Line::styled(truncate(note, col), cell.style));
+            rows.push(Line::styled(truncate(note, col_width), cell.style));
         }
         rows
     };
 
-    let muted = Style::default().fg(MUTED);
-    let row_with_rule = |lhs: Option<&Line<'static>>, rhs: Option<&Line<'static>>| -> Line<'static> {
-        let mut spans: Vec<Span<'static>> = Vec::new();
-        if let Some(line) = lhs {
-            for span in &line.spans {
-                spans.push(Span::styled(span.content.clone(), span.style));
+    // Each data row: [pad | left text (padded) | pad | │ | pad | right text | pad]
+    let row_with_rule =
+        |lhs: Option<&Line<'static>>, rhs: Option<&Line<'static>>| -> Line<'static> {
+            let mut spans: Vec<Span<'static>> = Vec::new();
+            spans.push(Span::raw(" ".repeat(gutter)));
+            if let Some(line) = lhs {
+                for span in &line.spans {
+                    spans.push(Span::styled(span.content.clone(), span.style));
+                }
+                let used = columns(&line.to_string());
+                spans.push(Span::raw(" ".repeat(left_inner.saturating_sub(used))));
+            } else {
+                spans.push(Span::raw(" ".repeat(left_inner)));
             }
-            let used = columns(&line.to_string());
-            spans.push(Span::raw(" ".repeat(left.saturating_sub(used))));
-        } else {
-            spans.push(Span::raw(" ".repeat(left)));
-        }
-        spans.push(Span::styled("│".to_string(), muted));
-        if let Some(line) = rhs {
-            for span in &line.spans {
-                spans.push(Span::styled(span.content.clone(), span.style));
+            spans.push(Span::raw(" ".repeat(gutter)));
+            spans.push(Span::styled("│".to_string(), muted));
+            spans.push(Span::raw(" ".repeat(gutter)));
+            if let Some(line) = rhs {
+                for span in &line.spans {
+                    spans.push(Span::styled(span.content.clone(), span.style));
+                }
+                let used = columns(&line.to_string());
+                spans.push(Span::raw(" ".repeat(right_inner.saturating_sub(used))));
+            } else {
+                spans.push(Span::raw(" ".repeat(right_inner)));
             }
-        }
-        Line::from(spans)
-    };
+            spans.push(Span::raw(" ".repeat(gutter)));
+            Line::from(spans)
+        };
+
+    let mut rule = "─".repeat(left_col);
+    rule.push('┼');
+    rule.push_str(&"─".repeat(right_col));
+    let cross = Line::styled(rule, muted);
 
     let mut rows = Vec::new();
     for (group_index, group) in cells.chunks(2).enumerate() {
         if group_index > 0 {
-            // Cross rule: horizontal line with a cross at the column divider.
-            let mut rule = "─".repeat(left);
-            rule.push('┼');
-            rule.push_str(&"─".repeat(right));
-            rows.push(Line::styled(rule, muted));
+            rows.push(cross.clone());
         }
-        let lhs = block(&group[0], left);
-        let rhs = group.get(1).map(|cell| block(cell, right));
+        let lhs = block(&group[0], left_inner);
+        let rhs = group.get(1).map(|cell| block(cell, right_inner));
         let height = lhs.len().max(rhs.as_ref().map_or(0, Vec::len));
         for index in 0..height {
-            rows.push(row_with_rule(lhs.get(index), rhs.as_ref().and_then(|r| r.get(index))));
+            rows.push(row_with_rule(
+                lhs.get(index),
+                rhs.as_ref().and_then(|r| r.get(index)),
+            ));
         }
     }
     rows
@@ -288,7 +384,7 @@ mod tests {
         system::SystemStats,
         ui::{self, View},
     };
-    use ratatui::{Terminal, backend::TestBackend, widgets::Paragraph};
+    use ratatui::{Terminal, backend::TestBackend, style::Color, widgets::Paragraph};
     fn sample() -> NetworkState {
         let mut state = NetworkState::new(true, Duration::from_secs(10));
         for route in 0..ROUTES.len() {
@@ -476,11 +572,11 @@ mod tests {
     }
     #[test]
     fn grid_layout_puts_two_routes_on_each_row() {
-        let rows = grid_lines(&sample(), 42, Instant::now());
+        let rows = grid_lines(&sample(), 43, Instant::now());
         // Two route rows per group plus one cross rule between them.
         assert_eq!(rows.len(), 5, "{rows:?}");
         assert!(
-            rows.iter().all(|row| row.width() <= 42),
+            rows.iter().all(|row| row.width() <= 43),
             "a row overflowed: {rows:?}"
         );
         let headings: Vec<_> = rows.iter().map(Line::to_string).collect();
@@ -508,14 +604,13 @@ mod tests {
     fn grid_layout_keeps_diagnostic_notes_inside_their_column() {
         let mut state = sample();
         for index in [0, 2] {
-            state.routes[index].current.as_mut().unwrap().note =
-                Some(format!("grid-note-{index}"));
+            state.routes[index].current.as_mut().unwrap().note = Some(format!("grid-note-{index}"));
         }
-        let rows = grid_lines(&state, 42, Instant::now());
+        let rows = grid_lines(&state, 43, Instant::now());
         // Two groups: 3 rows each (heading, values, note) + 1 cross rule = 7.
         assert_eq!(rows.len(), 7, "{rows:?}");
         assert!(
-            rows.iter().all(|row| row.width() <= 42),
+            rows.iter().all(|row| row.width() <= 43),
             "a row overflowed: {rows:?}"
         );
         let text = rows
@@ -525,5 +620,88 @@ mod tests {
             .join("\n");
         assert!(text.contains("grid-note-0"), "{text}");
         assert!(text.contains("grid-note-2"), "{text}");
+    }
+
+    #[test]
+    fn grid_layout_keeps_right_hand_rows_when_the_left_block_is_shorter() {
+        let mut state = sample();
+        state.routes[1].current.as_mut().unwrap().note = Some("HTTP 429".into());
+        let rows = grid_lines(&state, 42, Instant::now());
+        let text = rows
+            .iter()
+            .map(Line::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("HTTP 429"), "{text}");
+        assert!(
+            rows.iter().all(|row| row.width() <= 42),
+            "a row overflowed: {rows:?}"
+        );
+    }
+
+    #[test]
+    fn grid_layout_fits_name_and_rate_in_a_narrow_column() {
+        let mut state = sample();
+        state.routes[1].current.as_mut().unwrap().note = Some("HTTP 429".into());
+        for width in [28u16, 30, 42] {
+            let rows = grid_lines(&state, width, Instant::now());
+            assert!(
+                rows.iter().all(|row| row.width() <= width as usize),
+                "width={width}: {rows:?}"
+            );
+            let text = rows
+                .iter()
+                .map(Line::to_string)
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(text.contains("OpenCode Go"), "{width}: {text}");
+            assert!(text.contains("100.0%"), "{width}: {text}");
+            assert!(text.contains("HTTP 429"), "{width}: {text}");
+            assert_eq!(
+                text.matches("4580ms").count(),
+                ROUTES.len(),
+                "{width}: {text}"
+            );
+        }
+    }
+
+    fn fg_of(rows: &[Line], needle: &str) -> Option<Color> {
+        for row in rows {
+            for span in &row.spans {
+                if span.content.contains(needle) {
+                    return span.style.fg.or(row.style.fg);
+                }
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn connect_latency_uses_band_colors() {
+        let mut state = NetworkState::new(true, Duration::from_secs(10));
+        for (route, ms) in [150u64, 200, 500, 800].into_iter().enumerate() {
+            state.apply(NetworkUpdate {
+                route,
+                at: Instant::now(),
+                probe: Probe {
+                    connect: Some(Duration::from_millis(ms)),
+                    response: Some(Duration::from_millis(100)),
+                    status: Some(200),
+                    note: None,
+                    retry_after: Duration::ZERO,
+                },
+            });
+        }
+        let now = Instant::now();
+        let rows = lines(&state, 36, now);
+        assert_eq!(fg_of(&rows, "150ms"), Some(GREEN), "{rows:?}");
+        assert_eq!(fg_of(&rows, "200ms"), Some(GREEN), "{rows:?}");
+        assert_eq!(fg_of(&rows, "500ms"), Some(AMBER), "{rows:?}");
+        assert_eq!(fg_of(&rows, "800ms"), Some(RED), "{rows:?}");
+        let grid = grid_lines(&state, 42, now);
+        assert_eq!(fg_of(&grid, "150ms"), Some(GREEN), "{grid:?}");
+        assert_eq!(fg_of(&grid, "200ms"), Some(GREEN), "{grid:?}");
+        assert_eq!(fg_of(&grid, "500ms"), Some(AMBER), "{grid:?}");
+        assert_eq!(fg_of(&grid, "800ms"), Some(RED), "{grid:?}");
     }
 }

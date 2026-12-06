@@ -349,6 +349,34 @@ fn a_missing_database_says_so_instead_of_showing_zeros() {
 }
 
 #[test]
+fn fallback_hourly_trend_stays_within_the_viewport() {
+    let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+    let mut view = View::default();
+    terminal
+        .draw(|frame| {
+            draw(
+                frame,
+                &SystemStats::default(),
+                &[],
+                &sample_usage(),
+                &mut view,
+                100,
+            )
+        })
+        .unwrap();
+    assert!(
+        view.max_scroll < 30,
+        "fallback chart dominated the scroll: max_scroll={}",
+        view.max_scroll
+    );
+    let text = buffer_text(terminal.backend().buffer());
+    assert!(
+        text.contains("峰值") || text.contains("Token 趋势"),
+        "{text}"
+    );
+}
+
+#[test]
 fn the_total_survives_a_short_pane_without_a_double_frame() {
     let (text, _) = render(&sample_usage(), 80, 13);
     assert!(text.contains("累计"), "{text}");
@@ -374,7 +402,12 @@ fn the_lower_region_stays_fixed_when_the_quota_list_scrolls() {
     )
     .len() as u16;
     let (_, bottom) = right_rects(right, needed);
-    let rects = bottom_rects(bottom.expect("lower region"), &usage, &network, Instant::now());
+    let rects = bottom_rects(
+        bottom.expect("lower region"),
+        &usage,
+        &network,
+        Instant::now(),
+    );
     let quota_area = rects.quota.expect("quota panel");
 
     let mut terminal = Terminal::new(TestBackend::new(160, 50)).unwrap();
@@ -450,8 +483,8 @@ fn the_ai_column_splits_a_trend_over_a_bottom_aligned_route_grid() {
     assert_eq!(trend.height + routes.height, bottom.height);
     assert_eq!(trend.bottom(), routes.y);
     assert!(trend.height > routes.height, "{trend:?} {routes:?}");
-    assert_eq!(routes.width, 44, "{routes:?}");
-    assert_eq!(quota.width, 31, "{quota:?}");
+    assert_eq!(routes.width, 45, "{routes:?}");
+    assert_eq!(quota.width, 30, "{quota:?}");
 
     let mut terminal = Terminal::new(TestBackend::new(120, 48)).unwrap();
     let mut view = View::default();
@@ -768,7 +801,14 @@ fn the_layout_splits_system_left_and_ai_right() {
 
 #[test]
 fn the_left_column_loses_four_columns_to_the_ai_side() {
-    for (width, expected) in [(80, 28), (100, 36), (115, 42), (120, 44), (140, 44), (160, 44)] {
+    for (width, expected) in [
+        (80, 28),
+        (100, 36),
+        (115, 42),
+        (120, 44),
+        (140, 44),
+        (160, 44),
+    ] {
         assert_eq!(sidebar_width(width), expected, "width={width}");
     }
     let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();

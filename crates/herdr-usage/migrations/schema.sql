@@ -110,3 +110,14 @@ CREATE TABLE IF NOT EXISTS cf_sync_state(
   period_end           TEXT NOT NULL,
   last_synced_at       INTEGER NOT NULL,
   cached_summary_json  TEXT NOT NULL);
+
+-- hy4-flash / hy4flash-free 是同一模型的不同渠道拼写，统一按 tencent/hy4-flash 计费与统计。
+-- 四个 spelling 全部用显式别名指向同一个 model_price，避免裸名回退导致拆分或漏计价。
+INSERT INTO model_alias(raw_model, model_id, ignore, resolved_by, remark) VALUES
+  ('hy4-flash',       'tencent/hy4-flash', 0, 'exact', 'omp 裸模型名对齐 OpenRouter hy4-flash'),
+  ('hy4-flash-free',  'tencent/hy4-flash', 0, 'manual', 'hy4-flash 的免费通道，按用户要求统一按 hy4-flash 计费'),
+  ('hy4flash-free',   'tencent/hy4-flash', 0, 'manual', 'hy4flash-free 与 hy4-flash 是同一模型的不同渠道拼写，统一计费'),
+  ('hy4free',         'tencent/hy4-flash', 0, 'manual', 'hy4free 为 hy4-flash 的历史免费渠道拼写，统一计费')
+ON CONFLICT(raw_model) DO UPDATE SET
+  model_id = excluded.model_id, ignore = excluded.ignore,
+  resolved_by = excluded.resolved_by, remark = excluded.remark;
