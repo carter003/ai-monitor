@@ -105,6 +105,19 @@ Token 数据来自 `~/.local/share/herdr/usage.db`，由 Herdr 侧的 `herdr-usa
 
 运行只需要 Linux 及交互终端，不需要 Rust、Node、Python 或额外的 TUI 插件。建议窗格至少 32 列、24 行；更小的窗格有降级显示。
 
+## 0.8.1 更新
+
+当前版本为 `v0.8.1`。
+
+- **OpenCode Go**：omp 改为把凭据封存进系统 vault 后（`agent.db` 的 `data` 为密文、`salt` 列非空），
+  看板按 omp 自己的格式（HKDF-SHA256 派生密钥 + AES-256-GCM）解密读取，master key 经
+  Secret Service 读取（`secret-tool lookup service sh.omp.agent account credential-key`），
+  只在进程内缓存，不落盘、不打印。vault 不可用时回退到明文凭据行与 OpenCode 的 `auth.json`，行为不变。
+- **AGY / AGY2**：token 改存系统 keyring 后 profile 里不再有 `antigravity-oauth-token` 文件，
+  身份校验改为 oauth token 文件或 `jetski_state.pbtxt` 会话状态文件任一存在即视为已初始化；
+  从未初始化的 profile 仍不启动 CLI。已初始化但会话失效时由查询栅栏（浏览器桩 + 登录提示中止）
+  报「登录已失效」。
+
 ## 0.8.0 更新
 
 右栏下半的三张柱状图（「今日 Token」「本月 Token」「本月金额」）已删除，本月模型排行保留并固定为

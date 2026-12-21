@@ -1,6 +1,6 @@
 [package]
 name = "ai-monitor"
-version = "0.8.0"
+version = "0.8.1"
 edition = "2024"
 rust-version = "1.88"
 description = "A standalone Linux terminal dashboard for system resources and AI quotas"
@@ -15,6 +15,10 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "std"
 rusqlite = { version = "0.32.1", features = ["bundled"] }
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
 libc = "0.2"
+aes-gcm = "0.10"
+base64 = "0.22"
+hkdf = "0.12"
+sha2 = "0.10"
 
 [dev-dependencies]
 tempfile = "3"

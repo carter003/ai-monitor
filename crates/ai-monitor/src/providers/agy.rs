@@ -52,19 +52,28 @@ fn browser_blocker(home: &Path) -> io::Result<PathBuf> {
 
 pub(super) fn profile_identity(profile: &Path, title: &str) -> Result<String, FetchError> {
     // Check presence before spawning: an unauthenticated CLI can open a browser.
-    // Metadata detects profile replacement without reading the OAuth document.
-    let metadata = fs::metadata(profile.join("antigravity-cli/antigravity-oauth-token"))
-        .ok()
-        .filter(|m| m.is_file() && m.len() > 0)
-        .ok_or_else(|| FetchError::auth(format!("请先登录 {title}")))?;
-    Ok(fingerprint(&format!(
-        "{:?}:{}:{}:{}:{}",
-        profile,
-        metadata.dev(),
-        metadata.ino(),
-        metadata.mtime(),
-        metadata.mtime_nsec()
-    )))
+    // File-storage profiles keep the token in `antigravity-oauth-token`; current
+    // CLI versions keep it in the OS keyring and leave only session state
+    // (`jetski_state.pbtxt`) in the profile. Either file marks an initialized
+    // profile; metadata detects replacement without reading either document.
+    // A profile with neither was never logged in and must not spawn the CLI.
+    for name in ["antigravity-oauth-token", "jetski_state.pbtxt"] {
+        let path = profile.join("antigravity-cli").join(name);
+        let Ok(metadata) = fs::metadata(&path) else {
+            continue;
+        };
+        if metadata.is_file() && metadata.len() > 0 {
+            return Ok(fingerprint(&format!(
+                "{:?}:{}:{}:{}:{}",
+                profile,
+                metadata.dev(),
+                metadata.ino(),
+                metadata.mtime(),
+                metadata.mtime_nsec()
+            )));
+        }
+    }
+    Err(FetchError::auth(format!("请先登录 {title}")))
 }
 
 pub(super) fn fetch(
@@ -237,5 +246,19 @@ sleep 60
         assert!(error.invalidate);
         assert!(error.message.contains("登录已失效"), "{}", error.message);
         assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn keyring_only_profile_is_an_initialized_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        cli(home, USAGE);
+        let profile = home.join(".gemini");
+        let state = profile.join("antigravity-cli/jetski_state.pbtxt");
+        fs::create_dir_all(state.parent().unwrap()).unwrap();
+        fs::write(&state, "fixture").unwrap();
+        profile_identity(&profile, "AGY").unwrap();
+        let cards = fetch(&profile, "AGY", home, &AtomicBool::new(false)).unwrap();
+        assert_eq!(cards[0].meters[0].remaining, Some(25.));
     }
 }

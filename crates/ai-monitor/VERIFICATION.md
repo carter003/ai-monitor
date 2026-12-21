@@ -1,5 +1,34 @@
 # 验证记录
 
+## AGY / OpenCode Go 额度显示修复（2026-12-21，0.8.1）
+
+- 根因（AGY）：当前 Antigravity CLI 把 token 存入系统 keyring，profile（`~/.gemini`）内不再有
+  `antigravity-cli/antigravity-oauth-token` 文件（只剩 `jetski_state.pbtxt` 等会话状态）。
+  `profile_identity` 在 spawn 前按该文件判登录，必然报「请先登录 AGY」，手工运行 CLI 的 `/usage` 正常。
+- 根因（OpenCode Go）：omp 改为把 `auth_credentials` 封存在 OS vault：`data` 为密文、`salt` 列非空
+  （HKDF-SHA256 派生密钥 + AES-256-GCM，master key 在 Secret Service
+  `service=sh.omp.agent, account=credential-key`，Bun schema `com.oven-sh.bun.Secret`）。
+  旧代码把 `data` 当明文 JSON 解析永远落空，再回退到不存在的 `~/.local/share/opencode/auth.json`，
+  报「请先连接 OpenCode Go」。Go 接口本身未变（同钥直连 `/zen/go/v1/usage` 返回 200，
+  `rolling/weekly/monthly` 的 `percent`/`resetsAt` 与解析器一致）。
+- 修复：`omp_auth_key_in_db` 检测 `salt` 列（PRAGMA，无列的旧库照常），非空行按 omp 格式解密
+  （master key 经 `secret-tool lookup` 读一次、进程内 `LazyLock` 缓存、不落盘不打印；
+  新增 `aes-gcm`/`hkdf`/`sha2`/`base64` 直接依赖），无 vault 时跳过封存行并回退明文行与 `auth.json`；
+  `profile_identity` 改为 oauth token 文件或 `jetski_state.pbtxt` 任一存在即视为已初始化
+  （从未初始化的 profile 仍不启动 CLI），浏览器桩与登录提示中止等既有栅栏不变。
+- 回归：新增 `omp_auth_key_unseals_vault_credentials_and_falls_back_without_a_vault`
+  （测试 master 封存行解密、无 vault 回退明文行）与 `keyring_only_profile_is_an_initialized_profile`
+  （无 token 文件、仅会话状态文件时身份通过且 `/usage` 成功）。
+  `cargo test -p ai-monitor`：229 passed + 1 main + 4 终端集成，1 ignored；
+  `cargo clippy -p ai-monitor --all-targets --no-deps -- -D warnings` 通过；`cargo fmt` 已应用。
+- 实机：新 binary 在 PTY（200×55，临时配置端口 19998）抓取，AI 额度面板显示
+  AGY `5H 100%`／`周 81.35%`、OpenCode Go `5H 100%`／`周 100%`／`月 70%`，
+  与同钥直连接口及手工 CLI `/usage` 的快照一致（数值仅为当时快照）。
+  AGY2 显示「登录已失效」：其 profile 被本机 wrapper 强制文件存储而文件不存在，CLI 实际进入
+  交互登录被栅栏中止，属真实未登录，需在终端重新登录 `agy2`，不是显示问题。
+- 安装：Release 已原子替换 `~/.local/bin/ai-monitor` 并核对 SHA-256 与构建产物一致；
+  已运行的旧进程仍为旧版，退出并重开 `ai-monitor` 后生效。
+
 ## 0.8.0 右栏下半改为本月 TOP10 + 远端主机资源（2026-12-06）
 
 - 变更：删除三张柱状图及两张分桶聚合查询（`Bucketed`／`Bucket`／`days_in_month` 一并移除，
