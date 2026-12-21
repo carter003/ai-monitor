@@ -7,12 +7,35 @@ import { TokenRateMeter } from './lib/token-rate-meter.mjs';
 import { CodexRolloutFollower } from './lib/codex-rollout-follower.mjs';
 import { listPaneStateFiles, processIdentity, initialModel, withPaneLock, writeState } from './lib/codex-host.mjs';
 
+function readChild(parentTranscript, threadId, child) {
+  if (!child.path) {
+    const dir = path.dirname(parentTranscript);
+    const name = fs.readdirSync(dir).find((entry) => entry.endsWith(`-${threadId}.jsonl`));
+    if (!name) return;
+    child.path = path.join(dir, name);
+  }
+  const fd = fs.openSync(child.path, 'r');
+  try {
+    const stat = fs.fstatSync(fd);
+    if (child.inode !== undefined && child.inode !== stat.ino) return;
+    child.inode = stat.ino;
+    while (child.offset < stat.size) {
+      const buffer = Buffer.alloc(Math.min(stat.size - child.offset, 65536));
+      const count = fs.readSync(fd, buffer, 0, buffer.length, child.offset);
+      if (!count) break;
+      child.offset += count;
+      child.follower.append(buffer.subarray(0, count));
+    }
+  } finally { fs.closeSync(fd); }
+}
+
 function createPaneWatcher(publisher) {
   const watcher = {
     publisher,
     meter: new TokenRateMeter({ minTokens: 0, minTimeMs: 0 }),
     state: undefined,
     follower: undefined,
+    children: new Map(),
     inode: undefined,
     offset: 0,
     model: undefined,
@@ -22,13 +45,20 @@ function createPaneWatcher(publisher) {
     active: true,
     clearing: undefined,
   };
+  const onUsage = (tokens, duration) => {
+    watcher.meter.observe(tokens, duration);
+    watcher.rate = Number((watcher.meter.rate() ?? 0).toFixed(1));
+    watcher.dirty = true;
+  };
+  // /review and similar child threads write their own rollout next to the parent's.
+  const followChild = (threadId) => {
+    if (watcher.children.has(threadId) || watcher.children.size >= 16) return;
+    watcher.children.set(threadId, { path: undefined, offset: 0, inode: undefined, follower: new CodexRolloutFollower({ onUsage }) });
+  };
   const makeFollower = () => new CodexRolloutFollower({
     onModel(value) { if (value) { watcher.model = value; watcher.dirty = true; } },
-    onUsage(tokens, duration) {
-      watcher.meter.observe(tokens, duration);
-      watcher.rate = Number((watcher.meter.rate() ?? 0).toFixed(1));
-      watcher.dirty = true;
-    },
+    onUsage,
+    onForeignThread: followChild,
   });
   watcher.snapshot = () => {
     watcher.dirty = false;
@@ -41,6 +71,7 @@ function createPaneWatcher(publisher) {
       watcher.inode = undefined;
       watcher.rate = 0;
       watcher.meter.reset();
+      watcher.children.clear();
       watcher.model = next.model || initialModel();
       watcher.lastHookModel = next.model;
       watcher.follower = makeFollower();
@@ -61,6 +92,7 @@ function createPaneWatcher(publisher) {
         if ((watcher.inode !== undefined && watcher.inode !== stat.ino) || stat.size < watcher.offset) {
           watcher.offset = 0;
           watcher.follower = makeFollower();
+          watcher.children.clear();
           watcher.meter.reset();
           watcher.rate = 0;
           watcher.dirty = true;
@@ -76,6 +108,9 @@ function createPaneWatcher(publisher) {
       } finally { fs.closeSync(fd); }
     } catch (error) {
       if (error.code !== 'ENOENT') throw error;
+    }
+    for (const [threadId, child] of watcher.children) {
+      try { readChild(watcher.state.transcriptPath, threadId, child); } catch { /* Retry next tick. */ }
     }
     if (watcher.dirty) void watcher.snapshot();
   };

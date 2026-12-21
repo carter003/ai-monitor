@@ -18,7 +18,7 @@ OMP 的 `omp-subagent-model.js` 让未配置的 task 角色继承当前父模型
 
 Codex Hook 只接收 Herdr 根交互会话：检查环境、会话标识、绝对路径 transcript 和 `/proc` 宿主身份，排除 exec/review/mcp 与嵌套 OMP。全局共用单个只读观察器（所有运行中的 Codex 面板复用同一进程，全部退出后自动退出），不监听端口，不拦截模型请求。Hook 和观察器通过 Linux util-linux 的 `flock` 协调状态更新。会话切换或模型变更实时更新对应面板状态；退出清理 metadata，异常宿主退出后约 1 秒清理。Herdr metadata TTL 为 5 秒。安装器同时写入可执行入口 `~/.codex/herdr-tps-hook`，供共享 `app-server-daemon` 模式下的本地 `codex-cli-local` TUI 补丁以各面板自身环境触发。
 
-`$model` 从 Hook 或顶层配置初始化，随后跟随 Rollout 的模型变更。`$tps` 使用服务端 `token_usage_record.usage.output_tokens`（含隐藏推理），按每个推理步/工具步刷新，保留一位小数。优先使用生成项时间戳，缺失时回退请求间隔或任务时长；不估算文本 token。长回复中途的速率更新频率取决于原生日志刷盘。
+`$model` 从 Hook 或顶层配置初始化，随后跟随 Rollout 的模型变更。`$tps` 使用服务端 `token_usage_record.usage.output_tokens`（含隐藏推理），按每个推理步/工具步刷新，保留一位小数。分母只算模型生成时间：从本次响应首个输出项开始（工具结果返回后才计请求起点，工具执行不计入），到 `token_usage_record` 结束；只流式输出工具参数、没有输出项时间戳的响应，用请求间隔减去最近观测到的首 token 等待；不估算文本 token。`/review` 等子线程在独立 Rollout 中调用模型，父 Rollout 只镜像其条目；观察器按镜像条目的 `thread_id` 找到同目录子 Rollout 并计入父面板速率。OMP 与原生工作行保持一致，从 `message_start` 开始计时，历史种子直接使用 `duration`。长回复中途的速率更新频率取决于原生日志刷盘。
 
 Rust 采集器在持续观察到同一把 `opencode-go` Key 单独启用的时段内，将新请求归因为 `single_credential`。历史 `herdr-api-key-sticky-v1` 日志仍可读取，已停用旧凭据不参与新请求自动归因，不再读取 `agent.db` 的 cache 表。pro2 历史会话保留。
 

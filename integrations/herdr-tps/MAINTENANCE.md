@@ -50,7 +50,7 @@ node integrations/herdr-tps/install.mjs --uninstall
 Codex Web GPT 的升级、Runtime 清单、Native2 补丁继续通过 [独立维护入口](../codex-chatgpt-web-local/README.md)管理。
 
 
-Codex Sidecar 每次切换先 `resetForAgent(5000)`，即使没有初始 model 也清掉旧来源；单次 tick 读完当前文件尾再统一发布快照。`TokenRateMeter.observe` 按每步服务端 output tokens 与生成时长累加指数桶，历史按 5/20/80 秒的生成时间衰减，不把工具空闲时间加入生成分母。文件截断/替换同时重置 UTF8 半行解码与 response 去重状态。
+Codex Sidecar 每次切换先 `resetForAgent(5000)`，即使没有初始 model 也清掉旧来源；单次 tick 读完当前文件尾再统一发布快照。`TokenRateMeter.observe` 按每步服务端 output tokens 与生成时长累加指数桶，历史按 5/20/80 秒的生成时间衰减，不把工具空闲时间和首 token 等待加入生成分母；Codex 工具调用参数也属于 output tokens，其生成时间必须计入分母（见 README 口径）。文件截断/替换同时重置 UTF8 半行解码与 response 去重状态。
 
 Agent 定义由 OMP 原生 `task/discovery` 在扩展初始化时只读发现，包含项目、用户及插件优先级；配置修改后重载扩展刷新缓存。默认 model 可能为数组，只有唯一角色选择器与事件相符时才处理 eval。事件目前不包含 perCallModel 来源，内置 Agent 显式传入同一默认角色无法进一步区分，见 README 边界说明。
 

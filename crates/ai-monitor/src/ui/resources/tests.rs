@@ -72,7 +72,7 @@ fn normal_panel_matches_the_approved_groups_and_column_order() {
         "逐核占用",
         "CPU 趋势",
         "峰值 42.0%",
-        "最近 44 次采样",
+        "最近 44 秒",
         "0–100%",
     ] {
         assert!(text.contains(value), "missing {value}:\n{text}");
@@ -96,7 +96,7 @@ fn normal_panel_matches_the_approved_groups_and_column_order() {
     assert_eq!(buffer[(2, 17)].symbol(), "─");
     assert!(line(&buffer, 18).contains('▄'));
     assert!(line(&buffer, 18).contains('█'));
-    assert!(line(&buffer, 19).contains("最近 44 次采样"));
+    assert!(line(&buffer, 19).contains("最近 44 秒"));
 }
 
 #[test]
@@ -221,7 +221,7 @@ fn history_peak_and_count_describe_the_visible_samples_only() {
     let text = text_of(&buffer);
     assert!(text.contains("峰值 3.0%"));
     assert!(!text.contains("99.0%"));
-    assert!(text.contains("最近 44 次采样"));
+    assert!(text.contains("最近 44 秒"));
     assert!(text.contains("0–100%"));
     assert_eq!(buffer[(45, 17)].symbol(), "▁");
     assert_eq!(buffer[(45, 16)].symbol(), "─");
@@ -485,7 +485,7 @@ fn invalid_history_samples_are_gaps_not_shifted_timestamps() {
     };
     let buffer = render(&stats, 48, 21);
     assert!(text_of(&buffer).contains("峰值 100.0%"));
-    assert!(text_of(&buffer).contains("最近 6 次采样"));
+    assert!(text_of(&buffer).contains("最近 6 秒"));
     for y in 16..19 {
         for x in 40..44 {
             assert_eq!(

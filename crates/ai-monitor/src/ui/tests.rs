@@ -566,7 +566,19 @@ fn the_full_day_keeps_48_columns_before_quotas_give_up_width() {
         half_hour.tokens = 113_800_000;
     }
     let network = network_fixture();
-    for (width, quota_width) in [(114, 19), (115, 19), (120, 22), (124, 26), (160, 26)] {
+    for (width, quota_width) in [
+        (99, 13),
+        (100, 14),
+        (104, 18),
+        (105, 19),
+        (111, 19),
+        (113, 19),
+        (114, 19),
+        (115, 19),
+        (120, 22),
+        (124, 26),
+        (160, 26),
+    ] {
         let right = Rect::new(sidebar_width(width), 0, width - sidebar_width(width), 47);
         let needed = token_panel_lines(
             &usage,
@@ -608,6 +620,12 @@ fn the_full_day_keeps_48_columns_before_quotas_give_up_width() {
         assert!(
             text.contains("X10M") && text.contains("峰值 113.8M"),
             "{text}"
+        );
+        assert!(!text.contains("紧凑"), "full day must not shrink: {text}");
+        assert_eq!(
+            buffer[(quota.right() - 1, quota.y)].symbol(),
+            "╮",
+            "quota title must not overwrite the corner: {width}: {text}"
         );
         let data: Vec<_> = (trend.x + 1..trend.right() - 1)
             .filter(|&x| {
@@ -983,10 +1001,13 @@ fn the_layout_splits_system_left_and_ai_right() {
 }
 
 #[test]
-fn the_left_column_loses_four_columns_to_the_ai_side() {
+fn the_left_column_gives_way_to_the_ai_side() {
     for (width, expected) in [
         (80, 28),
-        (100, 36),
+        (99, 32),
+        (100, 32),
+        (105, 32),
+        (110, 37),
         (115, 42),
         (120, 44),
         (140, 44),

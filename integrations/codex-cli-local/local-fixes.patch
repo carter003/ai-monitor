@@ -1,8 +1,8 @@
 diff --git a/codex-rs/tui/src/app.rs b/codex-rs/tui/src/app.rs
-index 7f39251..c67e8d2 100644
+index d68ab96..ee617c0 100644
 --- a/codex-rs/tui/src/app.rs
 +++ b/codex-rs/tui/src/app.rs
-@@ -239,6 +239,7 @@ mod exit_summary;
+@@ -246,6 +246,7 @@ mod exit_summary;
  mod experimental_features;
  mod feedback_upload;
  mod file_change_approvals;
@@ -222,10 +222,10 @@ index 0000000..73a6fcb
 +    }
 +}
 diff --git a/codex-rs/tui/src/app/session_lifecycle.rs b/codex-rs/tui/src/app/session_lifecycle.rs
-index 9d09827..9fc3535 100644
+index b0f80c5..245c2f3 100644
 --- a/codex-rs/tui/src/app/session_lifecycle.rs
 +++ b/codex-rs/tui/src/app/session_lifecycle.rs
-@@ -1415,6 +1415,11 @@ impl App {
+@@ -1450,6 +1450,11 @@ impl App {
          // history. If an initial message is provided, `enqueue_primary_thread_session` suppresses it
          // until the new session is configured and any replayed turns have been rendered.
          let interrupted_recovery = self.interrupt_cloud_resume_for_navigation();
@@ -237,7 +237,7 @@ index 9d09827..9fc3535 100644
          let (session_start_source, mut draft) = match start {
              FreshSessionStart::NewConversation => (
                  None,
-@@ -1430,7 +1435,7 @@ impl App {
+@@ -1466,7 +1471,7 @@ impl App {
          let prepared = StartupDraftPump::run_during_navigation(
              draft.as_mut(),
              tui,
@@ -246,7 +246,7 @@ index 9d09827..9fc3535 100644
          )
          .await;
          match prepared {
-@@ -1534,13 +1539,27 @@ impl App {
+@@ -1570,13 +1575,27 @@ impl App {
          &mut self,
          app_server: &mut AppServerSession,
          session_start_source: Option<ThreadStartSource>,
@@ -275,7 +275,7 @@ index 9d09827..9fc3535 100644
          let saved_cloud_environment = self
              .preferred_cloud_environment(&local_settings, app_server)
              .await
-@@ -1583,7 +1602,11 @@ impl App {
+@@ -1622,7 +1641,11 @@ impl App {
          }
          self.cancel_cloud_inventory_refresh(app_server).await;
          let prepared = match self
@@ -289,15 +289,16 @@ index 9d09827..9fc3535 100644
          {
              Ok(prepared) => prepared,
 diff --git a/codex-rs/tui/src/app/startup.rs b/codex-rs/tui/src/app/startup.rs
-index 7cd825e..7f8ff01 100644
+index 4556016..3877a4d 100644
 --- a/codex-rs/tui/src/app/startup.rs
 +++ b/codex-rs/tui/src/app/startup.rs
-@@ -1488,11 +1488,18 @@ See the Codex keymap documentation for supported actions and examples."
+@@ -1577,12 +1577,19 @@ See the Codex keymap documentation for supported actions and examples."
+             backends.set_preference_key(app.selected_backend_id(), "local");
          }
-         backends.settings = backend_settings;
  
 +        let mut herdr_tps_sync = super::herdr_tps::HerdrTpsSync::new(app.config.codex_home.as_path());
          let mut parked_side_completions = HashMap::<_, Vec<AppEvent>>::new();
+         let mut previous_view = app.chat_widget.view_id().clone();
          let exit_reason_result = if let Some(exit_reason) = pre_loop_exit_reason {
              Ok(exit_reason)
          } else {
@@ -308,32 +309,32 @@ index 7cd825e..7f8ff01 100644
 +                    app.chat_widget.current_model(),
 +                    !matches!(app.app_server_target, AppServerTarget::Embedded),
 +                );
-                 let displayed_session = backends.displayed;
-                 let displayed_owner = backends.displayed_owner();
-                 if let Some(events) = parked_side_completions.remove(&displayed_owner) {
-@@ -2082,6 +2089,7 @@ See the Codex keymap documentation for supported actions and examples."
-         };
+                 if managed_worktree.is_none() {
+                     app.release_abandoned_startup(&mut backends).await;
+                 }
+@@ -2261,6 +2268,7 @@ See the Codex keymap documentation for supported actions and examples."
+         }
          // Let the pending terminal poll unwind while the app server shuts down.
          tui.pause_events();
 +        herdr_tps_sync.shutdown().await;
+         drop(cloud_discovery);
+         app.chat_widget.cancel_image_paste();
          app.reconnect.cloud_resume = None;
-         // Skip pending inference on exit. Give the fallback writes a bounded chance
-         // to finish before closing the connections they use.
 diff --git a/codex-rs/tui/src/app/tests/new_session_tests.rs b/codex-rs/tui/src/app/tests/new_session_tests.rs
-index 663f101..3ca64c8 100644
+index 3a62163..ad6cc64 100644
 --- a/codex-rs/tui/src/app/tests/new_session_tests.rs
 +++ b/codex-rs/tui/src/app/tests/new_session_tests.rs
-@@ -826,6 +826,7 @@ async fn replacement_uses_server_defaults_and_preserves_explicit_launch_settings
-         (None, "shadowed", "server-model", "high"),
+@@ -946,6 +946,7 @@ async fn replacement_uses_server_defaults_and_preserves_explicit_launch_settings
          (None, "shadowed_overview", "server-model", "high"),
          (None, "saved", "server-model", "high"),
+         (None, "other_provider", "server-model", "high"),
 +        (None, "clear", "current-thread-model", "medium"),
          (Some("medium"), "model", "cli-model", "high"),
          (Some("medium"), "effort", "server-model", "low"),
          (None, "profile_model", "profile-model", "high"),
-@@ -903,6 +904,11 @@ async fn replacement_uses_server_defaults_and_preserves_explicit_launch_settings
-                 ..test_thread_session(ThreadId::new(), client_home.path().to_path_buf())
-             });
+@@ -1029,6 +1030,11 @@ async fn replacement_uses_server_defaults_and_preserves_explicit_launch_settings
+             ..test_thread_session(ThreadId::new(), client_home.path().to_path_buf())
+         });
          match explicit {
 +            "clear" => {
 +                app.chat_widget.set_model("current-thread-model");
@@ -343,7 +344,7 @@ index 663f101..3ca64c8 100644
              "model" => app.harness_overrides.model = Some("cli-model".to_string()),
              "effort" | "shadowed" | "shadowed_overview" => app.cli_kv_overrides.push((
                  "model_reasoning_effort".to_string(),
-@@ -953,14 +959,19 @@ async fn replacement_uses_server_defaults_and_preserves_explicit_launch_settings
+@@ -1079,14 +1085,19 @@ async fn replacement_uses_server_defaults_and_preserves_explicit_launch_settings
              app.open_agents_overview(&server);
          }
          let mut tui = crate::tui::test_support::make_test_tui()?;
@@ -372,10 +373,10 @@ index 663f101..3ca64c8 100644
          assert_eq!(starts.len(), 1);
          assert_eq!(
 diff --git a/codex-rs/tui/src/chatwidget/tests/plan_mode.rs b/codex-rs/tui/src/chatwidget/tests/plan_mode.rs
-index 0f99fae..2197d98 100644
+index 130e0a6..d09624f 100644
 --- a/codex-rs/tui/src/chatwidget/tests/plan_mode.rs
 +++ b/codex-rs/tui/src/chatwidget/tests/plan_mode.rs
-@@ -1409,6 +1409,20 @@ async fn mode_switch_surfaces_reasoning_change_notification_when_model_stays_sam
+@@ -1417,6 +1417,20 @@ async fn mode_switch_surfaces_reasoning_change_notification_when_model_stays_sam
      );
  }
  

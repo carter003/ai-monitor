@@ -233,3 +233,28 @@ test('OMP uses the public resolved context when native compaction removes earlie
   assert.equal(resolutions, 2);
   await handlers.get('session_shutdown')();
 });
+
+test('OMP matches native full-duration timing for live hidden-reasoning waits and history seeding', async () => {
+  const { reporter } = fixture();
+  reporter.start('one', 'model', 0);
+  // 4.5 s of hidden reasoning / wait before visible output, then 500 ms of deltas.
+  reporter.append('one', 'text', 'x'.repeat(100), 'model', 4500);
+  reporter.append('one', 'text', 'x'.repeat(100), 'model', 4750);
+  reporter.pause(5000, 5000, 500);
+  // Native OMP starts the meter at message_start, so 500 tokens over 5 s stays near 100 tok/s
+  // instead of spiking to ~1000 tok/s over the 500 ms visible tail.
+  assert.ok(reporter.lastRate > 90 && reporter.lastRate < 115, `rate ${reporter.lastRate}`);
+  await reporter.close();
+
+  const seeded = [];
+  const handlers = new Map();
+  registerOmpTpsHandlers({ on: (event, handler) => handlers.set(event, handler) }, {
+    setModel() {}, start() {}, append() {}, pause() {}, close() {},
+    seed: (...args) => seeded.push(args),
+  });
+  handlers.get('session_start')({}, {
+    model: { id: 'model' },
+    sessionManager: { getBranch: () => [{ type: 'message', message: { role: 'assistant', duration: 10_000, ttft: 6_000, usage: { output: 400 } } }] },
+  });
+  assert.deepEqual(seeded, [[400, 10_000]]);
+});

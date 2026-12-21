@@ -160,12 +160,6 @@ impl SystemSampler {
             .collect();
         self.stats.cpu = values.first().copied();
         self.stats.cores = values.into_iter().skip(1).collect();
-        if let Some(cpu) = self.stats.cpu {
-            self.stats.cpu_history.push_back(cpu);
-            if self.stats.cpu_history.len() > 240 {
-                self.stats.cpu_history.pop_front();
-            }
-        }
         self.previous = current;
         let (used, total, swap_used, swap_total) = memory(sample.meminfo);
         self.stats.memory_used = used;
@@ -508,7 +502,7 @@ mod tests {
         assert_eq!(sampler.stats.network_tx_per_sec, Some(1000.0));
         assert_eq!(sampler.stats.disk_read_per_sec, Some(2560.0));
         assert_eq!(sampler.stats.disk_write_per_sec, Some(1024.0));
-        assert_eq!(sampler.stats.cpu_history.len(), 1);
+        assert!(sampler.stats.cpu_history.is_empty());
     }
 
     /// A remote host that reboots, or a stream that reorders markers, must

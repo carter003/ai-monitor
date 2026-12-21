@@ -268,3 +268,41 @@ test('first observer waits for the spawning hook to commit ownership', async t =
   released = true;
   await until(() => output.includes('committed'));
 });
+
+test('review child thread rollout supplies the parent pane rate', async t => {
+  const { startSidecar } = await import('../codex-herdr-sidecar.js');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'herdr-review-child-'));
+  const previousHome = process.env.CODEX_HOME;
+  process.env.CODEX_HOME = root;
+  t.after(() => {
+    if (previousHome === undefined) delete process.env.CODEX_HOME; else process.env.CODEX_HOME = previousHome;
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+  const parent = path.join(root, 'rollout-a-parent-id.jsonl'), child = path.join(root, 'rollout-b-child-id.jsonl');
+  const file = path.join(root, 'state.json');
+  const write = (f, rows) => fs.appendFileSync(f, rows.map(r => JSON.stringify(r) + '\n').join(''));
+  write(parent, [
+    { type: 'session_meta', payload: { id: 'parent-id' } },
+    { type: 'event_msg', payload: { type: 'item_completed', thread_id: 'parent-id', item: { type: 'EnteredReviewMode' } } },
+    // Mirrored child items must not create usage samples in the parent.
+    { type: 'event_msg', payload: { type: 'item_completed', thread_id: 'child-id', started_at_ms: 0, completed_at_ms: 1, item: { type: 'Reasoning' } } },
+  ]);
+  fs.writeFileSync(child, '');
+  fs.writeFileSync(file, JSON.stringify({ sidecarPid: process.pid, codexPid: process.pid,
+    codexStartTime: processIdentity(process.pid).startTime, sessionId: 'parent-id', transcriptPath: parent }));
+  const snapshots = [];
+  const observer = startSidecar(file, { autoStart: false, publisher: {
+    resetForAgent: async () => {}, clearAll: async () => {},
+    publishSnapshot: async value => snapshots.push(value),
+  } });
+  t.after(() => observer.shutdown());
+  assert.equal(snapshots.at(-1).rate, 0);
+  write(child, [
+    { type: 'session_meta', payload: { id: 'child-id' } },
+    { type: 'turn_context', timestamp: '2026-01-01T00:00:00Z', payload: { model: 'm' } },
+    { type: 'event_msg', timestamp: '2026-01-01T00:00:03Z', payload: { type: 'item_completed', thread_id: 'child-id', started_at_ms: Date.parse('2026-01-01T00:00:02Z'), completed_at_ms: Date.parse('2026-01-01T00:00:03Z'), item: { type: 'Reasoning' } } },
+    { type: 'token_usage_record', timestamp: '2026-01-01T00:00:12Z', payload: { response_id: 'c1', usage: { output_tokens: 500 } } },
+  ]);
+  observer.tick();
+  assert.equal(snapshots.at(-1).rate, 50);
+});

@@ -1,8 +1,8 @@
 use ai_monitor::{
     config::Config,
     model::{Source, SourceState, UsageStats},
-    remote::RemoteView,
-    system::SystemSampler,
+    remote::{RemoteStatus, RemoteView},
+    system::{SystemSampler, SystemStats},
     ui::{self, View},
     worker::{Update, Workers},
 };
@@ -140,6 +140,27 @@ fn main() {
     }
 }
 
+fn advance_cpu_trends(local: &mut SystemStats, remote: &mut RemoteView, fresh: bool, seconds: u64) {
+    fn advance(stats: &mut SystemStats, fresh: bool, seconds: u64) {
+        let value = stats.cpu.filter(|_| fresh && stats.error.is_none());
+        for _ in 1..seconds.min(240) {
+            stats.cpu_history.push_back(f64::NAN);
+        }
+        stats.cpu_history.push_back(value.unwrap_or(f64::NAN));
+        stats
+            .cpu_history
+            .drain(..stats.cpu_history.len().saturating_sub(240));
+    }
+    advance(local, true, seconds);
+    if remote.configured {
+        advance(
+            &mut remote.stats,
+            fresh && remote.status == RemoteStatus::Live,
+            seconds,
+        );
+    }
+}
+
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     if std::env::args_os().len() > 1 {
         return Err("直接运行 ai-monitor 即可，无需参数".into());
@@ -196,6 +217,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut network =
         ai_monitor::network::NetworkState::new(config.network_enabled, config.network_interval);
     let remote_options = config.remote.clone();
+    let remote_interval = remote_options.as_ref().map(|options| options.interval);
+    let mut remote_valid_until = Instant::now();
     let mut states: Vec<_> = Source::ALL
         .into_iter()
         .map(|source| SourceState::new(source, refresh))
@@ -332,14 +355,25 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             dirty = true;
         }
         if let Some(handle) = remote_handle
-            && let Some(latest) = handle.updates.try_take()
+            && let Some(mut latest) = handle.updates.try_take()
         {
+            latest.stats.cpu_history = std::mem::take(&mut remote.stats.cpu_history);
+            if let Some(interval) = remote_interval {
+                remote_valid_until = Instant::now() + interval + Duration::from_secs(1);
+            }
             remote = latest;
             dirty = true;
         }
-        if tick.elapsed() >= Duration::from_secs(1) {
+        let elapsed = tick.elapsed().as_secs();
+        if elapsed > 0 {
             sampler.sample();
-            tick = Instant::now();
+            tick += Duration::from_secs(elapsed);
+            advance_cpu_trends(
+                &mut sampler.stats,
+                &mut remote,
+                Instant::now() <= remote_valid_until,
+                elapsed,
+            );
             dirty = true;
         }
     }
@@ -353,8 +387,35 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 #[cfg(test)]
-mod hangup_tests {
+mod tests {
     use super::*;
+
+    #[test]
+    fn trends_share_seconds_even_when_ssh_is_slower_or_stale() {
+        let mut local = SystemStats::default();
+        let mut remote = RemoteView::new("host".into(), true);
+        remote.status = RemoteStatus::Live;
+        for second in 1..=6 {
+            local.cpu = Some(f64::from(second));
+            if second % 2 == 0 {
+                remote.stats.cpu = local.cpu;
+            }
+            advance_cpu_trends(&mut local, &mut remote, true, 1);
+        }
+        assert!(remote.stats.cpu_history[0].is_nan());
+        assert_eq!(
+            &remote.stats.cpu_history.make_contiguous()[1..],
+            &[2., 2., 4., 4., 6.]
+        );
+        advance_cpu_trends(&mut local, &mut remote, false, 2);
+        assert_eq!(local.cpu_history.len(), 8);
+        assert_eq!(remote.stats.cpu_history.len(), 8);
+        assert!(local.cpu_history[6].is_nan());
+        assert!(remote.stats.cpu_history[7].is_nan());
+        advance_cpu_trends(&mut local, &mut remote, true, 500);
+        assert_eq!(local.cpu_history.len(), 240);
+        assert_eq!(remote.stats.cpu_history.len(), 240);
+    }
 
     /// Without a controlling terminal `open("/dev/tty")` fails, which must
     /// read as "terminal gone" - the same answer the watchdog needs after a

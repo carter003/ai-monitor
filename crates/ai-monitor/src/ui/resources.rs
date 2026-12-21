@@ -314,8 +314,6 @@ fn history(frame: &mut Frame, area: Rect, stats: &SystemStats) {
     if area.height < HISTORY_HEIGHT as u16 || area.width == 0 {
         return;
     }
-    // One real sample per column: eighth-block bars have four times the
-    // vertical resolution of quadrants. Do not average away short spikes.
     let samples: Vec<_> = stats
         .cpu_history
         .iter()
@@ -399,7 +397,7 @@ fn history(frame: &mut Frame, area: Rect, stats: &SystemStats) {
         frame.render_widget(Paragraph::new(lines), graph);
     }
     let footer = row(area, area.height - 1);
-    let count = format!("最近 {} 次采样", samples.len());
+    let count = format!("最近 {} 秒", samples.len());
     let scale = "0–100%";
     let scale_len = columns(scale) as u16;
     let count_width = footer.width.saturating_sub(scale_len + 1);

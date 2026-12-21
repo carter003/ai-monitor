@@ -121,3 +121,15 @@ INSERT INTO model_alias(raw_model, model_id, ignore, resolved_by, remark) VALUES
 ON CONFLICT(raw_model) DO UPDATE SET
   model_id = excluded.model_id, ignore = excluded.ignore,
   resolved_by = excluded.resolved_by, remark = excluded.remark;
+
+-- Muse Ember 1.1 的三个 channel spelling（omp/opencode-go 裸名、-free 后缀与
+-- OpenRouter 风格的 :free 后缀）指向同一模型；统一别名，使 token 统计与网页排行
+-- 合并为一行。OpenRouter 目录现仅有付费版 meta/muse-ember-1.1（免费版已下架），
+-- 三个 spelling 一律按该最新价计费，与 hy4-flash 免费通道同口径。
+INSERT INTO model_alias(raw_model, model_id, ignore, resolved_by, remark) VALUES
+  ('muse-ember-1.1',           'meta/muse-ember-1.1', 0, 'manual', 'omp/opencode-go 裸模型名，与 muse-ember-1.1-free 及 meta/muse-ember-1.1:free 合并统计并按 OpenRouter 最新价计费'),
+  ('muse-ember-1.1-free',      'meta/muse-ember-1.1', 0, 'manual', 'omp 免费通道拼写，与 muse-ember-1.1 及 meta/muse-ember-1.1:free 合并统计'),
+  ('meta/muse-ember-1.1:free', 'meta/muse-ember-1.1', 0, 'manual', 'OpenRouter 风格免费通道，统一为同一模型')
+ON CONFLICT(raw_model) DO UPDATE SET
+  model_id = excluded.model_id, ignore = excluded.ignore,
+  resolved_by = excluded.resolved_by, remark = excluded.remark;

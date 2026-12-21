@@ -363,11 +363,19 @@ fn bottom_rects(
         // Reserve the compact chart's 48 half-hour columns before tightening
         // quotas. Wider panes keep the usual quota width; narrower ones give
         // up quota decoration before falling back to a smaller time scale.
+        // When the usual quota floor still leaves the trend short of its
+        // fixed width, quotas stack into the narrow column the quota module
+        // already supports instead of shrinking the chart to half its span.
         let trend_width = usage_chart::MIN_FIXED_INNER_WIDTH + 2;
+        let quota_min = if area.width >= trend_width + PANEL_GAP + QUOTA_STACKED_MIN_WIDTH {
+            QUOTA_STACKED_MIN_WIDTH
+        } else {
+            QUOTA_MIN_WIDTH
+        };
         let quota_width = area
             .width
             .saturating_sub(PANEL_GAP + trend_width)
-            .clamp(QUOTA_MIN_WIDTH, QUOTA_PREFERRED_WIDTH);
+            .clamp(quota_min, QUOTA_PREFERRED_WIDTH);
         let network_width = area.width - PANEL_GAP - quota_width;
         let grid_width = network_width.saturating_sub(2);
         let network_rows = network::grid_lines(network, grid_width, now)
@@ -418,6 +426,9 @@ const NETWORK_NARROW: u16 = 30;
 const QUOTA_PREFERRED_WIDTH: u16 = 26;
 /// Compact quotas drop margins and use the actual field widths first.
 const QUOTA_MIN_WIDTH: u16 = 19;
+/// Borders plus the quota module's 11-column stacked inner width. Meters
+/// stack to separate rows there, but values and reset times stay complete.
+const QUOTA_STACKED_MIN_WIDTH: u16 = 13;
 // Adjacent border cells keep their strokes one column apart. Reclaim the
 // former empty gutter for the trend's independent Y-axis column.
 const PANEL_GAP: u16 = 0;
@@ -426,11 +437,26 @@ const PANEL_GAP: u16 = 0;
 const MIN_REMOTE_NOTICE_HEIGHT: u16 = 3;
 const MIN_LOCAL_HEIGHT: u16 = resources::MIN_LOCAL_HEIGHT;
 
+/// Narrowest left resources panel: below this the core grid and meters
+/// lose more than the right column gains.
+const MIN_SIDEBAR_WIDTH: u16 = 32;
+
 fn sidebar_width(width: u16) -> u16 {
-    (width * 2 / 5)
+    let desired = (width * 2 / 5)
         .clamp(28, 48)
         .min(width / 2)
-        .saturating_sub(4)
+        .saturating_sub(4);
+    // The right column needs the fixed trend width plus a one-row quota
+    // panel. Shrink the left panel toward its floor before quotas stack,
+    // so the common ~105-column pane keeps both at full readability.
+    let full_right = usage_chart::MIN_FIXED_INNER_WIDTH + 2 + QUOTA_MIN_WIDTH;
+    if desired > MIN_SIDEBAR_WIDTH {
+        desired
+            .min(width.saturating_sub(full_right))
+            .max(MIN_SIDEBAR_WIDTH)
+    } else {
+        desired
+    }
 }
 fn panel(frame: &mut Frame, area: Rect, title: &str) -> Rect {
     let block = Block::default()

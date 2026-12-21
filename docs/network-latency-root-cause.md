@@ -1,6 +1,8 @@
 # AI 线路延迟与丢包：调查记录与根因
 
-日期：2026-11-14（§1–§9）；2026-12-06 追加 §10–§11
+日期：2026-11-14（§1–§9），2026-12-06 追加 §10–§11，2026-12-13 追加 §12
+
+**DNS 现状见 §12。** Windows 使用 NRPT 和 mosdns。已移除 WSL 分域规则，原生 DNS 隧道待 WSL 虚拟机重启验收。§11.6 会撤销早期定时器修复，本轮单独回滚见 §12.4。
 范围：本机 WSL2 + Windows 11 主机网络路径、`ai-monitor` 线路探测、Codex 真实调用链
 状态：**§1–§9 是历史调查**；§10 的第一版 `rt mtu` 修复于 2026-12-06 应用，但全面复查发现仍依赖目的地址的临时 PMTU 缓存。**§11 已补全公网 IPv4 TCP 冷连接 MSS 修复，并完成 DNS 幂等恢复、闲置 WSL VPN daemon 停用、Windows WPAD 关闭及 IPv4 优先配置与验收。** VPN 服务端 IPv6 转发仍未修复；Windows 地址优先级也不能约束所有应用自带的连接竞速算法，详见 §11。
 
@@ -507,4 +509,71 @@ $d=Join-Path $env:LOCALAPPDATA 'AI-Monitor\network-remediation\20261206-110219'
 & "$d\wpad.ps1" -Action Restore
 # 以下命令在提升的 PowerShell中执行，仅恢复本轮修改的一个前缀：
 & "$d\ipv4-preference.ps1" -Action Restore
+```
+
+## 12. 2026-12-13 让 WSL 跟随 Windows DNS
+
+### 12.1 Windows 实际规则
+
+Windows 11 26300、WSL 3.0.5、Debian。以下为 Windows AmneziaVPN 已连接的实测快照。Windows 策略和服务未修改。
+
+1. Windows DNS Client 的有效 NRPT 有 8 条。`.` 指向 `127.0.0.1`，其显示名仍是旧的 Direct DNSPod DoH。另 7 条指向 WLAN 路由器 `192.168.31.1`，包括 `.local`、`.lan`、`.home.arpa`、`msftconnecttest.com`、`.msftconnecttest.com`、`captive.apple.com`、`.captive.apple.com`。
+2. 回环 UDP/TCP 53 的进程都是开机自启的 mosdns。旧的 Direct DNS 计划任务已禁用。WSL NAT 网关 UDP 53 对应 SharedAccess。两条入口不能等同。mosdns 配置在 Windows 的 `%LOCALAPPDATA%\AmneziaCnOptimize\mosdns\config.yaml`。
+3. mosdns 先查缓存，容量 8192，`lazy_cache_ttl=86400`。下表按配置顺序列出后续行为。海外、未知分支的 AAAA 查询会返回 NOERROR 空答复。海外 A 查询异常或超过 2000 ms 后可能使用国内 DoH 兜底。
+
+| 规则 | 实际处理 |
+|---|---|
+| 本地和联网检测 | 路由器 UDP 53，覆盖 local、lan、home.arpa、internal、msftconnecttest.com、msftncsi.com、captive.apple.com、connectivitycheck.gstatic.com、connectivitycheck.android.com、detectportal.firefox.com、nmcheck.gnome.org 和 clients3.google.com |
+| 海外列表 | 先于国内列表。除 AAAA 外，并发查询 `1.1.1.1` 和 `8.8.8.8` 的 UDP 53。列表含 grok.com、chatgpt.com、openai.com、opencode.ai、x.ai 及 google 后缀 |
+| 国内列表 | 并发向 `https://doh.pub/dns-query` 查询，实际连接 `1.12.12.12` 和 `120.53.53.53`，含 qq.com 和 baidu.com |
+| 未知域名 | 除 AAAA 外先查国内 DoH。A 记录命中国内 IP 表则接受，否则丢弃该答复再走海外逻辑。其他类型有响应时可直接接受 |
+
+4. AmneziaVPN IPv4 metric 为 5，WLAN 为 30。VPN 有 653 条 IPv4 路由。实际查路由可见两台海外 DNS、两个 AI 入口的 Cloudflare 样本及 AGY 走 VPN，国内 DoH、路由器和曾引起超时的 `208.101.60.87` 走 WLAN。DNS 规则决定如何查名，连接出口还由目的地址的路由决定。未发现 IPv6 默认路由。
+5. 系统注册的 DNSPod DoH 模板开启自动升级，Cloudflare 和 Google 模板未开启自动升级。mosdns 自己指定各上游协议。实测 mosdns 与两台国内 DoH 服务器都有 TCP 443 连接。Chrome 和 Edge 的 Local State 安全 DNS 模式均为 off。WinHTTP 直连，WinINET 未启用固定代理或 PAC。Windows hosts 的两条有效映射指向局域网 ERP，未发现目标 AI 域名。WSL 仍保留自己的 hosts，含独立的 copilot.tencent.com 映射。
+6. AdGuard 服务日志记录了 DNS 过滤开启。16:10 以路由器为上游，16:27 以路由器为主，备用包含两台海外 DNS 和路由器。尚不能从日志推定它拦截了哪条具体请求。mosdns 在 12 月 12 日有目标域名海外转发告警，13 日截至检查时未发现相同目标告警。16:16 的异常 A 记录来源仍未逐包确认。
+
+### 12.2 已预置的模式
+
+[微软的 WSL 网络说明](https://learn.microsoft.com/en-us/windows/wsl/troubleshooting#networking-considerations-with-dns-tunneling)说明原生 DNS 隧道可应用 Windows NRPT，并要求允许生成 resolv.conf。[WSL 配置文档](https://learn.microsoft.com/en-us/windows/wsl/wsl-config)列出默认隧道地址和虚拟机重启要求。
+
+| Windows VPN | WSL amn0 | DNS 和数据路径 |
+|---|---|---|
+| 开 | 无 | 经 WSL 原生 DNS 隧道交给 Windows 系统策略，数据随 Windows Amnezia 分流 |
+| 关 | 无 | 同一个 Windows DNS 客户端，普通 Windows 路由。mosdns 规则仍可能存在，未给 AI 域名增加绕行或强制阻断 |
+| 关 | 开 | 原有 amn0 的 `~.` 接管 DNS，沿用 `1.1.1.1 1.0.0.1` 和 IPv4 全隧道。既有 IPv6 黑洞修正不变 |
+
+已将 `%USERPROFILE%\.wslconfig` 的 `dnsTunneling` 和 Debian `/etc/wsl.conf` 的 `generateResolvConf` 设为 true。保留 NAT、autoProxy=false、原有 timer 和 VPN 钩子。WSL 首版分域规则已删除，已在运行中核对全局域列表为空。
+
+- [resolved 配置](../integrations/amnezia-wsl-local/zz-wsl-tunnel.conf)已放到 `/etc/systemd/resolved.conf.d/`，下次启动覆盖旧全局上游。[同步脚本补丁](../integrations/amnezia-wsl-local/follow-windows.patch)相对 12 月 6 日的版本生成，已安装至 `/usr/local/libexec/amnezia-host-dns`。
+- `/mnt/wsl/resolv.conf` 出现 `10.255.255.254` 后，使用全局隧道端点并清除 eth0 的独立 DNS。脚本只在 /etc/resolv.conf 与 WSL 生成内容一致时恢复指向 resolved stub 的链接，避免直接读取文件的应用绕过 amn0。
+- 当前 VM 尚未重启，仍处于 NAT 兼容模式。无 amn0 时约每分钟从 Windows 读取 AmneziaVPN 接口 DNS，接口关闭或读取失败时使用 NAT 网关。此模式有切换延迟且绕过 NRPT。原生模式不轮询网卡，不在 WSL 复制 Windows 分域表。
+
+### 12.3 验收与待办
+
+Windows 系统 DNS 和直接查 mosdns 对 Grok 代理、ChatGPT、OpenCode、AGY、qq.com、example.net、www.msftconnecttest.com 的 A 集合与 AAAA 空结果一致。NAT 兼容模式下，三轮四条看板线路共 12 次 HTTPS HEAD 均通过证书校验并收到 HTTP 响应。此时 Grok、ChatGPT、OpenCode 的 IPv4 与 Windows 一致，但仍返回 AAAA，尚未达到完整继承标准。
+
+隔离网络命名空间使用真实 resolved、两台模拟 DNS 和独立的模拟隧道。相同域名在主机、amn0、主机三个阶段分别得到预期结果，amn0 期间主机查询数未增加。也验证了 NAT 兼容模式、接口 DNS 变化和恢复 stub。未中断实际 VPN 或 VM。
+
+保存全部 WSL 工作后，在 Windows PowerShell 执行 `wsl --shutdown` 并重新打开 Debian。Windows VPN 开、WSL amn0 关时，在仓库运行 [verify.sh](../integrations/amnezia-wsl-local/verify.sh)。它会检查隧道、解析路径、三个域名的 A/AAAA 和两个无认证 HTTPS 入口。重启前已确认该检查会报告兼容模式与 AAAA 差异。若仍显示 NAT，检查生成文件及服务日志，不能仅凭 HTTP 405 判为通过。Windows VPN 关闭、实际 amn0 上下线仍待实机复核。
+
+### 12.4 回滚
+
+本轮之前的备份在 `/var/backups/amnezia-host-dns-20261213T163124`。以下命令在 Debian root shell 执行。校验防止覆盖后续更改。执行后同样需保存工作并完整重启 WSL 虚拟机。
+
+```sh
+set -eu
+b=/var/backups/amnezia-host-dns-20261213T163124
+w="$(wslpath -u "$(powershell.exe -NoProfile -Command '$env:USERPROFILE' | tr -d '\r')")/.wslconfig"
+h=/usr/local/libexec/amnezia-host-dns
+c=/etc/systemd/resolved.conf.d/zz-wsl-tunnel.conf
+echo "4901c03247005d14acb3f02ae988feda4f5910af6d5acaea65286aee648a19e7  $w" | sha256sum -c -
+echo "baefed87bcf763e5ae107df153aa6da34f06b664edae1b0b06bb64f239d0a9f8  /etc/wsl.conf" | sha256sum -c -
+echo "7e076a208d935d5868de25df433fd53acc719fdb0363ecd71b08fd5f868290e0  $h" | sha256sum -c -
+echo "09294aafa030309c9cd401d4f27e084c92c2241a3b0aab7e33341923524e9837  $c" | sha256sum -c -
+cat "$b/windows.wslconfig" > "$w"
+install -m 0644 "$b/wsl.conf" /etc/wsl.conf
+install -m 0755 "$b/amnezia-host-dns" "$h"
+unlink "$c"
+systemctl reload systemd-resolved.service
+"$h" sync
 ```

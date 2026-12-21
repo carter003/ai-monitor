@@ -145,7 +145,13 @@ fn remaining_text(meter: &Meter) -> String {
 }
 
 pub(super) fn panel(frame: &mut Frame, area: Rect, states: &[SourceState], now: i64) -> Rect {
-    let title = " AI 额度 · 剩余 ";
+    // The full title needs its two corner cells; narrower stacked panes
+    // would otherwise clip it over the right border.
+    let title = if area.width >= 17 {
+        " AI 额度 · 剩余 "
+    } else {
+        " AI 额度 "
+    };
     let count = format!(
         " {} 项 ",
         states.iter().map(|s| s.cards.len()).sum::<usize>()

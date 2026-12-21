@@ -389,6 +389,21 @@ mod tests {
     }
 
     #[test]
+    fn muse_ember_11_channels_share_one_canonical_alias() {
+        let connection = memory();
+        for raw in ["meta/muse-ember-1.1:free", "muse-ember-1.1-free", "muse-ember-1.1"] {
+            let canonical: Option<String> = connection
+                .query_row(
+                    "SELECT model_id FROM model_alias WHERE raw_model = ?1",
+                    [raw],
+                    |row| row.get(0),
+                )
+                .expect("seeded alias");
+            assert_eq!(canonical.as_deref(), Some("meta/muse-ember-1.1"), "{raw}");
+        }
+    }
+
+    #[test]
     fn replaying_a_batch_is_absorbed_by_the_primary_key() {
         let mut connection = memory();
         let batch = [

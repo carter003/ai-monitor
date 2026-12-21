@@ -1,0 +1,144 @@
+--- a/amnezia-host-dns
++++ b/amnezia-host-dns
+@@ -17,10 +17,10 @@
+ print(ipaddress.IPv4Address(next(iter(gateways))))'
+ }
+
+-check_gateway() {
++check_host() {
+   local reply
+-  reply=$(timeout 5s dig "@$gateway" +time=2 +tries=1 +noall +comments +answer copilot.tencent.com A) || {
+-    echo "Windows DNS proxy at $gateway is unreachable. Existing VPN state is unchanged by this helper." >&2
++  reply=$(timeout 5s dig "@$host" +time=2 +tries=1 +noall +comments +answer copilot.tencent.com A) || {
++    echo "Host DNS endpoint at $host is unreachable. Existing VPN state is unchanged by this helper." >&2
+     return 1
+   }
+   awk '
+@@ -28,7 +28,7 @@
+     $3 == "IN" && $4 == "A" { answer=1 }
+     END { exit !(ok && answer) }
+   ' <<< "$reply" || {
+-    echo "Windows DNS proxy at $gateway returned no usable answer." >&2
++    echo "Host DNS endpoint at $host returned no usable answer." >&2
+     return 1
+   }
+ }
+@@ -45,23 +45,85 @@
+   fi
+ }
+
+-gateway=$(discover_gateway)
+-check_gateway
++# Compatibility path for a VM still running without DNS tunneling.
++# Read the live Windows adapter, including DNS changes after reconnects.
++# The system service does not inherit an interactive WSL session's socket.
++windows_amnezia_dns() {
++  local ps=/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe
++  WSL_INTEROP=/run/WSL/1_interop timeout 6s "$ps" -NoLogo -NonInteractive -NoProfile -Command '
++$ErrorActionPreference = "Stop"
++$nic = [Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces() | Where-Object { $_.Name -eq "AmneziaVPN" -and $_.OperationalStatus -eq "Up" }
++if (!$nic) { "off"; exit 0 }
++$dns = @($nic.GetIPProperties().DnsAddresses | Where-Object AddressFamily -eq InterNetwork)
++if (!$dns.Count) { exit 1 }
++$dns -join " "
++' </dev/null | tr -d '\r'
++}
++
++select_host_dns() {
++  local reply
++  if ! reply=$(windows_amnezia_dns); then
++    echo "Could not read Windows AmneziaVPN. Using the Windows DNS proxy." >&2
++    reply=off
++  fi
++  if [[ $reply == off ]]; then
++    host_dns=("$host")
++    source="Windows proxy"
++  else
++    # Accept only a single line of IPv4 addresses from the Windows API.
++    [[ $reply =~ ^([0-9.]+)(\ [0-9.]+)*$ ]] || { echo 'Invalid adapter DNS list.' >&2; exit 1; }
++    read -r -a host_dns <<< "$reply"
++    python3 -c 'import ipaddress,sys
++for ip in sys.argv[1:]:
++    ipaddress.IPv4Address(ip)' "${host_dns[@]}"
++    source="Windows AmneziaVPN"
++  fi
++}
++
++# WSL generates this file independently of our local stub. The tunnel endpoint
++# belongs to the VM and must not be bound to the physical eth0 link.
++stub=/run/systemd/resolve/stub-resolv.conf
++generated=/mnt/wsl/resolv.conf
++tunnel=10.255.255.254
++if grep -Eq '^nameserver[[:space:]]+10\.255\.255\.254[[:space:]]*$' "$generated"; then
++  host=$tunnel
++else
++  host=$(discover_gateway)
++  echo 'WSL DNS tunneling unavailable. NAT DNS does not inherit Windows NRPT.' >&2
++fi
++
+ if [[ $mode == check ]]; then
+-  echo "Windows DNS proxy is reachable: $gateway on $interface. No configuration changed."
++  if [[ $host != "$tunnel" ]]; then
++    select_host_dns
++    host=${host_dns[0]}
++  fi
++  check_host
++  echo "Host DNS endpoint $host is reachable. No configuration changed."
+   exit 0
+ fi
+ [[ $(id -u) == 0 ]] || { echo 'Changing link DNS requires root.' >&2; exit 1; }
++exec 9>/run/amnezia-host-dns.lock
++flock -w 5 9
+ systemctl is-active --quiet systemd-resolved.service
+
++# Keep programs reading resolv.conf on the same path as NSS during amn0 use.
++# Only restore the known WSL-generated file, never a custom resolver file.
++restore_stub() {
++  [[ $(readlink -f /etc/resolv.conf) != "$stub" ]] || return 0
++  if [[ -s $stub && -s $generated ]] && cmp -s /etc/resolv.conf "$generated"; then
++    ln -sfnT "$stub" /etc/resolv.conf
++  else
++    echo 'Unexpected /etc/resolv.conf. Leaving it untouched.' >&2
++    return 1
++  fi
++}
++
+ if [[ $mode == prepare-vpn ]]; then
+-  # Avoid two links with ~. while the VPN comes up.
+   set_link_property domain "$interface" ''
++  restore_stub
+   exit 0
+ fi
+
+-set_link_property dns "$interface" "$gateway"
+-set_link_property default-route "$interface" yes
+ if ip link show dev "$vpn_interface" >/dev/null 2>&1; then
+   # Reuse the existing root-owned DNS settings owner, including after resolved restarts.
+   AMNEZIA_DNS_SERVERS='1.1.1.1 1.0.0.1'
+@@ -74,10 +136,22 @@
+   set_link_property default-route "$vpn_interface" yes
+   set_link_property domain "$vpn_interface" '~.'
+   set_link_property domain "$interface" ''
+-  echo 'VPN DNS remains preferred; Windows DNS is ready for the next disconnect.'
++  echo 'All DNS follows the WSL VPN.'
++elif [[ $host == "$tunnel" ]]; then
++  # The global server comes from zz-wsl-tunnel.conf. A link-specific ~.
++  # on amn0 overrides it; no Windows adapter polling or domain lists.
++  set_link_property domain "$interface" ''
++  set_link_property dns "$interface" ''
++  set_link_property default-route "$interface" no
++  echo "Using Windows DNS client via WSL DNS tunnel $host."
+ else
+-  # A link-specific ~. also overrides the existing global public DNS settings.
+-  # No resolved restart or modification of its global configuration is needed.
++  select_host_dns
++  if ip link show dev "$vpn_interface" >/dev/null 2>&1; then
++    exit 0
++  fi
++  set_link_property dns "$interface" "${host_dns[@]}"
++  set_link_property default-route "$interface" yes
+   set_link_property domain "$interface" '~.'
+-  echo "VPN is absent; DNS now follows the Windows proxy $gateway."
++  echo "NAT compatibility mode via $source: ${host_dns[*]}."
+ fi
++restore_stub

@@ -32,3 +32,17 @@ test('uses request interval then task duration without estimating text tokens', 
   g.consume({ type: 'event_msg', payload: { type: 'task_complete', duration_ms: 1000 } });
   assert.deepEqual(usage.at(-1), [20, 1000]);
 });
+test('excludes first-token wait and tool runtime from generation time', () => {
+  const usage = [];
+  const f = new CodexRolloutFollower({ onUsage: (...v) => usage.push(v) });
+  const at = (s) => new Date(Date.UTC(2026, 0, 1) + s).toISOString();
+  f.consume({ type: 'turn_context', timestamp: at(0), payload: {} });
+  // Reasoning starts after a 2 s first-token wait; tool arguments stream until 10 s.
+  f.consume({ type: 'event_msg', timestamp: at(3000), payload: { type: 'item_completed', started_at_ms: Date.UTC(2026, 0, 1) + 2000, completed_at_ms: Date.UTC(2026, 0, 1) + 3000, item: { type: 'Reasoning' } } });
+  f.consume({ type: 'token_usage_record', timestamp: at(10000), payload: { response_id: 'a', usage: { output_tokens: 400 } } });
+  // The tool runs for 30 s; the next request leaves when its output returns.
+  f.consume({ type: 'response_item', timestamp: at(40000), payload: { type: 'custom_tool_call_output' } });
+  // A response that only streams tool arguments: subtract the observed 2 s wait.
+  f.consume({ type: 'token_usage_record', timestamp: at(46000), payload: { response_id: 'b', usage: { output_tokens: 200 } } });
+  assert.deepEqual(usage, [[400, 8000], [200, 4000]]);
+});
