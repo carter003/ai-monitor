@@ -18,8 +18,8 @@ mod tests;
 
 const TRACK: Color = Color::Rgb(205, 214, 221);
 const HISTORY_HEIGHT: usize = 4; // heading, at least two plot rows, footer
-/// Borders plus CPU/MEM/SWP/NET/DSK/LOAD for the local host.
-pub(super) const MIN_LOCAL_HEIGHT: u16 = 8;
+/// Borders plus CPU/MEM/SWP/硬盘/NET/DSK/LOAD.
+pub(super) const MIN_LOCAL_HEIGHT: u16 = 9;
 /// Plot rows a trend graph needs at minimum, and the most it may grow to.
 pub(super) const MIN_PLOT_ROWS: u16 = 2; // HISTORY_HEIGHT minus heading and footer
 pub(super) const MAX_PLOT_ROWS: u16 = 16;
@@ -33,16 +33,14 @@ fn core_columns(width: u16) -> usize {
     if width >= 28 { 2 } else { 1 }
 }
 
-/// Rows a panel needs besides its trend plot: borders, metric rows, an
-/// optional notice row, the per-core heading, the per-core grid, and the
-/// trend heading and footer.
-pub(super) fn chrome_rows(width: u16, core_count: usize, disk_row: bool, notice: bool) -> u16 {
-    let metrics = if disk_row { 7 } else { 6 };
+/// Rows a panel needs besides its trend plot: borders, the seven metric
+/// rows (CPU/MEM/SWP/硬盘/NET/DSK/LOAD), an optional notice row, the
+/// per-core heading, the per-core grid, and the trend heading and footer.
+pub(super) fn chrome_rows(width: u16, core_count: usize, notice: bool) -> u16 {
     let core_rows = core_count
         .max(1)
         .div_ceil(core_columns(content_width(width)));
-    (core_rows.min(u16::MAX as usize) as u16)
-        .saturating_add(2 + metrics + u16::from(notice) + 1 + 2)
+    (core_rows.min(u16::MAX as usize) as u16).saturating_add(2 + 7 + u16::from(notice) + 1 + 2)
 }
 
 /// Slices are always contained in the parent, including zero-sized panes.
@@ -488,14 +486,7 @@ pub(super) fn draw_system(frame: &mut Frame, area: Rect, stats: &SystemStats, ma
         (" 系统资源 ", CYAN)
     };
     let inner = panel(frame, area, title, color);
-    draw_body(
-        frame,
-        inner,
-        stats,
-        false,
-        stats.error.as_deref(),
-        max_plot_rows,
-    );
+    draw_body(frame, inner, stats, stats.error.as_deref(), max_plot_rows);
 }
 
 /// A second host, same panel: the remote stream feeds `SystemStats` through
@@ -562,7 +553,7 @@ pub(super) fn draw_remote(frame: &mut Frame, area: Rect, view: &RemoteView, max_
     } else {
         inner
     };
-    draw_body(frame, inner, &view.stats, true, None, max_plot_rows);
+    draw_body(frame, inner, &view.stats, None, max_plot_rows);
 }
 
 fn panel(frame: &mut Frame, area: Rect, title: &str, color: Color) -> Rect {
@@ -581,7 +572,6 @@ fn draw_body(
     frame: &mut Frame,
     inner: Rect,
     stats: &SystemStats,
-    disk_row: bool,
     error: Option<&str>,
     max_plot_rows: u16,
 ) {
@@ -639,26 +629,24 @@ fn draw_body(
         AMBER,
     );
     let mut y = 3;
-    if disk_row {
-        let disk = if stats.disk_total == 0 {
-            "不可用".into()
-        } else {
-            format!(
-                "{:.1}/{:.1} GiB",
-                gib(stats.disk_used),
-                gib(stats.disk_total)
-            )
-        };
-        metric(
-            frame,
-            row(inner, y),
-            "硬盘",
-            used_percent(stats.disk_used, stats.disk_total),
-            &disk,
-            CYAN,
-        );
-        y += 1;
-    }
+    let disk = if stats.disk_total == 0 {
+        "不可用".into()
+    } else {
+        format!(
+            "{:.1}/{:.1} GiB",
+            gib(stats.disk_used),
+            gib(stats.disk_total)
+        )
+    };
+    metric(
+        frame,
+        row(inner, y),
+        "硬盘",
+        used_percent(stats.disk_used, stats.disk_total),
+        &disk,
+        CYAN,
+    );
+    y += 1;
     io_row(
         frame,
         row(inner, y),

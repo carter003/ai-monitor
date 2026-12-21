@@ -11,11 +11,8 @@ use std::{
     time::Duration,
 };
 
-/// Browser launchers shared by Linux and WSL. The CLI reaches the Windows
-/// browser through these, so a failed lookup stops the popup.
 const BROWSER_LAUNCHERS: &[&str] = &[
     "xdg-open",
-    "wslview",
     "sensible-browser",
     "x-www-browser",
     "www-browser",
@@ -23,10 +20,6 @@ const BROWSER_LAUNCHERS: &[&str] = &[
     "google-chrome",
     "chromium",
     "chromium-browser",
-    "rundll32.exe",
-    "cmd.exe",
-    "powershell.exe",
-    "explorer.exe",
 ];
 
 /// A private PATH entry whose browser launchers exit non-zero.
@@ -202,7 +195,7 @@ printf '{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":
   printf 'BROWSER=%s\n' "$BROWSER"
   printf 'DISPLAY=%s\n' "${{DISPLAY-unset}}"
   printf 'PATH=%s\n' "$PATH"
-  for name in xdg-open wslview rundll32.exe; do
+  for name in xdg-open firefox chromium; do
     resolved=$(command -v "$name" || true)
     printf '%s=%s\n' "$name" "$resolved"
     if [ -n "$resolved" ]; then
@@ -222,7 +215,7 @@ printf '{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":
         assert!(env.contains("BROWSER=/bin/false"));
         assert!(env.contains("DISPLAY=unset"));
         let blocker = home.join(".cache/ai-monitor/no-browser");
-        for name in ["xdg-open", "wslview", "rundll32.exe"] {
+        for name in ["xdg-open", "firefox", "chromium"] {
             assert!(env.contains(&format!("{name}={}", blocker.join(name).display())));
             assert!(env.contains(&format!("{name}_exit=1")));
         }

@@ -1,6 +1,7 @@
 use std::{
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
-    fs, io,
+    fs,
+    io::{self, BufRead, BufReader},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -43,6 +44,7 @@ struct IoCounters {
 }
 
 const BLOCK_DEVICE_CACHE_TTL: Duration = Duration::from_secs(30);
+const DISK_REFRESH: Duration = Duration::from_secs(60);
 
 /// One `/proc` snapshot as text, from this host or from a remote one.
 ///
@@ -56,13 +58,13 @@ pub struct ProcSample<'a> {
     pub stat: &'a str,
     pub meminfo: &'a str,
     pub loadavg: &'a str,
-    pub net_route: &'a str,
+    pub interface: Option<&'a str>,
     pub net_dev: &'a str,
     pub diskstats: &'a str,
     pub devices: &'a HashSet<String>,
     /// None skips a refresh; Some carries the result of an attempted refresh,
-    /// including empty/invalid output when it failed.
-    pub df: Option<&'a str>,
+    /// including (0, 0) when it failed.
+    pub disk: Option<(u64, u64)>,
     pub marker_nanos: f64,
 }
 
@@ -73,6 +75,7 @@ pub struct SystemSampler {
     clock: Instant,
     /// Shared so a fresh sample reuses the cached set without copying it.
     cached_devices: Option<(Arc<HashSet<String>>, Instant)>,
+    last_disk_refresh: Option<Instant>,
     pub stats: SystemStats,
 }
 
@@ -84,6 +87,7 @@ impl Default for SystemSampler {
             previous_marker: None,
             clock: Instant::now(),
             cached_devices: None,
+            last_disk_refresh: None,
             stats: SystemStats::default(),
         }
     }
@@ -101,25 +105,38 @@ impl SystemSampler {
         }
     }
 
+    fn disk_refresh_due(&mut self) -> bool {
+        let due = self
+            .last_disk_refresh
+            .is_none_or(|at| at.elapsed() >= DISK_REFRESH);
+        if due {
+            self.last_disk_refresh = Some(Instant::now());
+        }
+        due
+    }
+
     fn read_local(&mut self) -> io::Result<()> {
         let marker_nanos = self.clock.elapsed().as_nanos() as f64;
         let stat = fs::read_to_string("/proc/stat")?;
         let meminfo = fs::read_to_string("/proc/meminfo")?;
         let loadavg = fs::read_to_string("/proc/loadavg")?;
         // Missing IO sources degrade to "no rate", they do not fail the sample.
-        let route = fs::read_to_string("/proc/net/route").unwrap_or_default();
+        let interface = fs::File::open("/proc/net/route")
+            .ok()
+            .and_then(|file| default_interface(BufReader::new(file)));
         let net_dev = fs::read_to_string("/proc/net/dev").unwrap_or_default();
         let diskstats = fs::read_to_string("/proc/diskstats").unwrap_or_default();
         let devices = self.block_devices();
+        let disk = self.disk_refresh_due().then(root_disk_usage);
         self.apply(&ProcSample {
             stat: &stat,
             meminfo: &meminfo,
             loadavg: &loadavg,
-            net_route: &route,
+            interface: interface.as_deref(),
             net_dev: &net_dev,
             diskstats: &diskstats,
             devices: &devices,
-            df: None,
+            disk,
             marker_nanos,
         })
     }
@@ -161,16 +178,14 @@ impl SystemSampler {
             .take(3)
             .collect::<Vec<_>>()
             .join("  ");
-        let interface = default_interface(sample.net_route);
         let counters = IoCounters {
-            network: network_counters(sample.net_dev, interface.as_deref()),
+            network: network_counters(sample.net_dev, sample.interface),
             disk: disk_counters(sample.diskstats, sample.devices),
         };
         self.io_rates(counters, sample.marker_nanos);
         // Scheduled gaps keep the previous figures; an attempted refresh must
-        // replace them even when it fails. The local reader always skips this.
-        if let Some(df) = sample.df {
-            let (used, total) = disk_usage(df);
+        // replace them even when it fails.
+        if let Some((used, total)) = sample.disk {
             self.stats.disk_used = used;
             self.stats.disk_total = total;
         }
@@ -243,12 +258,25 @@ fn device_rates(
     rates.map_or((None, None), |(read, write)| (Some(read), Some(write)))
 }
 
-fn default_interface(route: &str) -> Option<String> {
-    route.lines().skip(1).find_map(|line| {
-        let fields = line.split_whitespace().collect::<Vec<_>>();
-        let flags = u16::from_str_radix(fields.get(3)?, 16).ok()?;
-        (fields.get(1) == Some(&"00000000") && flags & 1 == 1).then(|| fields[0].to_owned())
-    })
+pub(crate) fn default_interface(mut route: impl BufRead) -> Option<String> {
+    let mut line = String::new();
+    route.read_line(&mut line).ok()?;
+    loop {
+        line.clear();
+        if route.read_line(&mut line).ok()? == 0 {
+            return None;
+        }
+        let mut fields = line.split_whitespace();
+        let Some(name) = fields.next() else { continue };
+        if fields.next() == Some("00000000")
+            && fields
+                .nth(1)
+                .and_then(|flags| u16::from_str_radix(flags, 16).ok())
+                .is_some_and(|flags| flags & 1 == 1)
+        {
+            return Some(name.to_owned());
+        }
+    }
 }
 
 fn network_counters(text: &str, interface: Option<&str>) -> Option<DeviceCounters> {
@@ -263,11 +291,11 @@ fn network_counters(text: &str, interface: Option<&str>) -> Option<DeviceCounter
         {
             continue;
         }
-        let fields = values.split_whitespace().collect::<Vec<_>>();
-        let Some(rx) = fields.first().and_then(|f| f.parse::<u64>().ok()) else {
+        let mut fields = values.split_whitespace();
+        let Some(rx) = fields.next().and_then(|field| field.parse::<u64>().ok()) else {
             continue;
         };
-        let Some(tx) = fields.get(8).and_then(|f| f.parse::<u64>().ok()) else {
+        let Some(tx) = fields.nth(7).and_then(|field| field.parse::<u64>().ok()) else {
             continue;
         };
         counters.insert(name.to_owned(), (rx, tx));
@@ -378,11 +406,22 @@ pub fn gib(bytes: u64) -> f64 {
     bytes as f64 / (1024.0 * 1024.0 * 1024.0)
 }
 
+fn root_disk_usage() -> (u64, u64) {
+    let Ok(stats) = rustix::fs::statvfs("/") else {
+        return (0, 0);
+    };
+    let used = stats.f_blocks.saturating_sub(stats.f_bfree);
+    (
+        used.saturating_mul(stats.f_frsize),
+        stats.f_blocks.saturating_mul(stats.f_frsize),
+    )
+}
+
 /// `df -P -k /` output: a header line, then one line per filesystem.
 ///
 /// Fields are taken from the right so a device name containing spaces cannot
 /// shift the numbers; only the root mount point counts.
-fn disk_usage(text: &str) -> (u64, u64) {
+pub(crate) fn disk_usage(text: &str) -> (u64, u64) {
     text.lines()
         .filter_map(|line| {
             let fields: Vec<&str> = line.split_whitespace().collect();
@@ -401,8 +440,21 @@ fn disk_usage(text: &str) -> (u64, u64) {
 mod tests {
     use super::*;
 
-    /// The remote panel feeds raw `/proc` text through `apply`; the numbers it
-    /// shows must come out of the same parsers as the local reader's.
+    #[test]
+    fn local_root_usage_has_valid_byte_counts() {
+        let (used, total) = root_disk_usage();
+        assert!(total > 0 && used <= total);
+    }
+
+    #[test]
+    fn local_disk_refresh_is_due_once_per_window() {
+        let mut sampler = SystemSampler::new();
+        assert!(sampler.disk_refresh_due());
+        assert!(!sampler.disk_refresh_due());
+        sampler.last_disk_refresh = Some(Instant::now() - DISK_REFRESH);
+        assert!(sampler.disk_refresh_due());
+    }
+
     #[test]
     fn a_text_snapshot_yields_the_same_metrics_as_the_local_reader() {
         fn sample<'a>(
@@ -416,11 +468,11 @@ mod tests {
                 stat,
                 meminfo: "MemTotal: 1000 kB\nMemAvailable: 400 kB\nSwapTotal: 100 kB\nSwapFree: 100 kB\n",
                 loadavg: "0.50 0.40 0.30 1/200 1234\n",
-                net_route: "Iface Destination Gateway Flags\neth0 00000000 0100007F 0003\n",
+                interface: Some("eth0"),
                 net_dev: net,
                 diskstats: disk,
                 devices,
-                df: None,
+                disk: None,
                 marker_nanos,
             }
         }
@@ -468,11 +520,11 @@ mod tests {
                 stat: "cpu 100 0 0 900\n",
                 meminfo: "MemTotal: 1000 kB\nMemAvailable: 400 kB\n",
                 loadavg: "0.1 0.1 0.1\n",
-                net_route: "",
+                interface: None,
                 net_dev: "h\nh\neth0: 1000 0 0 0 0 0 0 0 2000 0\n",
                 diskstats: "8 0 sda 1 0 10 0 2 0 20 0 0\n",
                 devices,
-                df: None,
+                disk: None,
                 marker_nanos,
             }
         }
@@ -506,11 +558,11 @@ mod tests {
                 stat: "cpu 1 2 3 4\n",
                 meminfo: "MemTotal: 1 kB\n",
                 loadavg: "",
-                net_route: "",
+                interface: None,
                 net_dev: "",
                 diskstats: "",
                 devices,
-                df,
+                disk: df.map(disk_usage),
                 marker_nanos: 1.0,
             }
         }
@@ -567,7 +619,9 @@ mod tests {
     fn network_uses_default_route_interface_without_double_counting() {
         let route = "Iface Destination Gateway Flags\neth0 00000000 0100007F 0003\namn0 00000001 00000000 0001\n";
         let dev = "header\nheader\nlo: 999 0 0 0 0 0 0 0 888 0\neth0: 1000 0 0 0 0 0 0 0 250 0\namn0: 700 0 0 0 0 0 0 0 600 0\n";
-        let interface = default_interface(route);
+        let mut remaining = route.as_bytes();
+        let interface = default_interface(&mut remaining);
+        assert!(remaining.starts_with(b"amn0"));
         assert_eq!(interface.as_deref(), Some("eth0"));
         assert_eq!(
             network_counters(dev, interface.as_deref()),

@@ -115,7 +115,6 @@ pub fn draw(
     let plot_rows = local_area.height.saturating_sub(resources::chrome_rows(
         local_area.width,
         system.cores.len(),
-        false,
         system.error.is_some(),
     ));
     resources::draw_system(frame, local_area, system, plot_rows);
@@ -267,17 +266,12 @@ pub fn draw(
 /// below it. Use every body row, including an odd remainder. The renderer
 /// shares the local plot budget with the remote host to keep both scales equal.
 fn left_rects(area: Rect, system: &SystemStats, remote: &RemoteView) -> (Rect, Option<Rect>) {
-    let local_chrome = resources::chrome_rows(
-        area.width,
-        system.cores.len(),
-        false,
-        system.error.is_some(),
-    );
+    let local_chrome =
+        resources::chrome_rows(area.width, system.cores.len(), system.error.is_some());
     let remote_capable = remote.configured && remote.has_data();
     let remote_notice =
         matches!(remote.status, RemoteStatus::Failed(_)) || remote.stats.error.is_some();
-    let remote_chrome =
-        resources::chrome_rows(area.width, remote.stats.cores.len(), true, remote_notice);
+    let remote_chrome = resources::chrome_rows(area.width, remote.stats.cores.len(), remote_notice);
     let both = local_chrome
         .saturating_add(remote_chrome)
         .saturating_add(2 * resources::MIN_PLOT_ROWS);
@@ -294,15 +288,15 @@ fn left_rects(area: Rect, system: &SystemStats, remote: &RemoteView) -> (Rect, O
             )),
         );
     }
-    if remote_capable && area.height >= MIN_LOCAL_HEIGHT + MIN_REMOTE_HEIGHT {
-        let local = area.height - MIN_REMOTE_HEIGHT;
+    if remote_capable && area.height >= MIN_LOCAL_HEIGHT * 2 {
+        let local = area.height - MIN_LOCAL_HEIGHT;
         return (
             Rect::new(area.x, area.y, area.width, local),
             Some(Rect::new(
                 area.x,
                 area.y + local,
                 area.width,
-                MIN_REMOTE_HEIGHT,
+                MIN_LOCAL_HEIGHT,
             )),
         );
     }
@@ -427,8 +421,6 @@ const QUOTA_MIN_WIDTH: u16 = 19;
 // Adjacent border cells keep their strokes one column apart. Reclaim the
 // former empty gutter for the trend's independent Y-axis column.
 const PANEL_GAP: u16 = 0;
-/// Borders plus CPU/MEM/SWP/硬盘/NET/DSK/LOAD.
-const MIN_REMOTE_HEIGHT: u16 = 9;
 /// Borders plus one notice row for a host that is not configured or has not
 /// reported yet.
 const MIN_REMOTE_NOTICE_HEIGHT: u16 = 3;

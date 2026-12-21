@@ -668,11 +668,11 @@ impl Record {
             stat: &self.stat,
             meminfo: &self.meminfo,
             loadavg: &self.loadavg,
-            net_route: &self.net_route,
+            interface: crate::system::default_interface(self.net_route.as_bytes()).as_deref(),
             net_dev: &self.net_dev,
             diskstats: &self.diskstats,
             devices: &devices,
-            df: self.df.as_deref(),
+            disk: self.df.as_deref().map(crate::system::disk_usage),
             marker_nanos,
         })
     }

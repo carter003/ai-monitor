@@ -721,7 +721,7 @@ fn remote_space_is_reserved_only_after_all_local_metric_rows_fit() {
         load: "0.42  0.43  0.44".into(),
         ..SystemStats::default()
     };
-    for height in [12, 16, 17, 18, 24] {
+    for height in [12, 16, 18, 19, 24] {
         let mut terminal = Terminal::new(TestBackend::new(120, height)).unwrap();
         let mut view = View::default();
         terminal
@@ -744,6 +744,7 @@ fn remote_space_is_reserved_only_after_all_local_metric_rows_fit() {
             "MEM",
             "3.0/8.0 GiB",
             "SWP",
+            "硬盘",
             "NET",
             "DSK",
             "0.42",
@@ -753,7 +754,7 @@ fn remote_space_is_reserved_only_after_all_local_metric_rows_fit() {
                 "height {height} missing {value}: {local_text}"
             );
         }
-        assert_eq!(remote_area.is_some(), height >= 18, "height {height}");
+        assert_eq!(remote_area.is_some(), height >= 19, "height {height}");
     }
 }
 
@@ -790,11 +791,16 @@ fn both_trend_graphs_share_one_height_and_a_fixed_scale() {
     let column = Rect::new(0, 0, sidebar_width(120), 39);
     let (local_area, remote_area) = left_rects(column, &local, &remote);
     let remote_area = remote_area.expect("remote panel");
-    let local_plot = local_area.height
-        - resources::chrome_rows(local_area.width, local.cores.len(), false, false);
+    let local_plot =
+        local_area.height - resources::chrome_rows(local_area.width, local.cores.len(), false);
     let remote_plot = remote_area.height
-        - resources::chrome_rows(remote_area.width, remote.stats.cores.len(), true, false);
-    assert_eq!(local_plot, remote_plot);
+        - resources::chrome_rows(remote_area.width, remote.stats.cores.len(), false);
+    // The odd remainder row goes to the remote panel; both render the
+    // shared local plot budget, as the bar-row assertion proves below.
+    assert!(
+        remote_plot == local_plot || remote_plot == local_plot + 1,
+        "{local_plot} vs {remote_plot}"
+    );
     assert!(local_plot >= resources::MIN_PLOT_ROWS);
     let bar_rows = |area: Rect| {
         (area.y..area.bottom())

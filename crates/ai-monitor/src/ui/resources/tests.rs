@@ -53,7 +53,7 @@ fn text_of(buffer: &Buffer) -> String {
 
 #[test]
 fn normal_panel_matches_the_approved_groups_and_column_order() {
-    let buffer = render(&fixture(), 48, 20);
+    let buffer = render(&fixture(), 48, 21);
     let text = text_of(&buffer);
     for value in [
         "12 逻辑核",
@@ -84,18 +84,19 @@ fn normal_panel_matches_the_approved_groups_and_column_order() {
     // Labels never overlay a colored gauge background.
     assert!(buffer.content.iter().all(|cell| cell.bg == Color::Reset));
     assert!(line(&buffer, 3).contains("SWP"));
-    assert!(line(&buffer, 4).contains("NET"));
-    assert!(line(&buffer, 8).contains("01"));
-    assert!(line(&buffer, 8).contains("07"));
-    assert!(line(&buffer, 13).contains("06"));
-    assert!(line(&buffer, 13).contains("12"));
-    assert!(line(&buffer, 14).contains("CPU 趋势"));
-    assert!(line(&buffer, 15).chars().all(|c| matches!(c, '│' | ' ')));
-    assert!(line(&buffer, 16).contains('▂'));
-    assert_eq!(buffer[(2, 16)].symbol(), "─");
-    assert!(line(&buffer, 17).contains('▄'));
-    assert!(line(&buffer, 17).contains('█'));
-    assert!(line(&buffer, 18).contains("最近 44 次采样"));
+    assert!(line(&buffer, 4).contains("硬盘"));
+    assert!(line(&buffer, 5).contains("NET"));
+    assert!(line(&buffer, 9).contains("01"));
+    assert!(line(&buffer, 9).contains("07"));
+    assert!(line(&buffer, 14).contains("06"));
+    assert!(line(&buffer, 14).contains("12"));
+    assert!(line(&buffer, 15).contains("CPU 趋势"));
+    assert!(line(&buffer, 16).chars().all(|c| matches!(c, '│' | ' ')));
+    assert!(line(&buffer, 17).contains('▂'));
+    assert_eq!(buffer[(2, 17)].symbol(), "─");
+    assert!(line(&buffer, 18).contains('▄'));
+    assert!(line(&buffer, 18).contains('█'));
+    assert!(line(&buffer, 19).contains("最近 44 次采样"));
 }
 
 #[test]
@@ -111,10 +112,10 @@ fn compact_panel_hides_history_before_dropping_cores() {
     for y in 1..=3 {
         assert!(!line(&buffer, y).contains('━'));
     }
-    assert!(line(&buffer, 8).contains("01"));
-    assert!(line(&buffer, 8).contains("07"));
-    assert!(line(&buffer, 13).contains("06"));
-    assert!(line(&buffer, 13).contains("12"));
+    assert!(line(&buffer, 9).contains("01"));
+    assert!(line(&buffer, 9).contains("07"));
+    assert!(line(&buffer, 14).contains("06"));
+    assert!(line(&buffer, 14).contains("12"));
     assert!(!text.contains("12/12"));
 }
 
@@ -170,12 +171,12 @@ fn error_rows_do_not_drop_cores() {
         error: Some("系统指标读取失败".into()),
         ..fixture()
     };
-    let buffer = render(&stats, 48, 20);
+    let buffer = render(&stats, 48, 21);
     let text = text_of(&buffer);
     assert!(text.contains("系统指标读取失败"));
     assert!(!text.contains("18/20"));
-    assert!(line(&buffer, 18).contains("10"));
-    assert!(line(&buffer, 18).contains("20"));
+    assert!(line(&buffer, 19).contains("10"));
+    assert!(line(&buffer, 19).contains("20"));
     assert!(!text.contains("CPU 趋势"));
 }
 
@@ -185,7 +186,7 @@ fn many_cores_have_an_explicit_visible_total_and_do_not_keep_a_decorative_plot()
         cores: vec![4.; 192],
         ..fixture()
     };
-    let buffer = render(&stats, 48, 15);
+    let buffer = render(&stats, 48, 16);
     let text = text_of(&buffer);
     assert!(text.contains("12/192"), "{text}");
     assert!(!text.contains("CPU 趋势"));
@@ -200,12 +201,12 @@ fn odd_core_count_is_column_major_without_repeating_the_last_core() {
         ..fixture()
     };
     let buffer = render(&stats, 48, 20);
-    assert!(line(&buffer, 8).contains("01"));
-    assert!(line(&buffer, 8).contains("04"));
-    assert!(line(&buffer, 9).contains("02"));
-    assert!(line(&buffer, 9).contains("05"));
-    assert!(line(&buffer, 10).contains("03"));
-    assert!(!line(&buffer, 10).contains("05"));
+    assert!(line(&buffer, 9).contains("01"));
+    assert!(line(&buffer, 9).contains("04"));
+    assert!(line(&buffer, 10).contains("02"));
+    assert!(line(&buffer, 10).contains("05"));
+    assert!(line(&buffer, 11).contains("03"));
+    assert!(!line(&buffer, 11).contains("05"));
 }
 
 #[test]
@@ -232,21 +233,21 @@ fn startup_history_is_right_aligned() {
         cpu_history: [3., 3., 3., 3.].into(),
         ..fixture()
     };
-    let buffer = render(&stats, 48, 20);
+    let buffer = render(&stats, 48, 21);
     for (x, y, symbol) in [
-        (2, 15, " "),
-        (2, 16, "─"),
-        (2, 17, " "),
-        (41, 15, " "),
-        (41, 16, "─"),
-        (41, 17, " "),
+        (2, 16, " "),
+        (2, 17, "─"),
+        (2, 18, " "),
+        (41, 16, " "),
+        (41, 17, "─"),
+        (41, 18, " "),
     ] {
         assert_eq!(buffer[(x, y)].symbol(), symbol, "{x},{y}");
     }
     for x in 42..46 {
-        assert_eq!(buffer[(x, 15)].symbol(), " ");
-        assert_eq!(buffer[(x, 16)].symbol(), "─");
-        assert_eq!(buffer[(x, 17)].symbol(), "▁");
+        assert_eq!(buffer[(x, 16)].symbol(), " ");
+        assert_eq!(buffer[(x, 17)].symbol(), "─");
+        assert_eq!(buffer[(x, 18)].symbol(), "▁");
     }
 }
 
@@ -295,17 +296,16 @@ fn rendering_stays_inside_an_offset_panel() {
 #[test]
 fn chrome_rows_cover_borders_metrics_cores_and_the_trend_frame() {
     assert_eq!(MIN_PLOT_ROWS as usize + 2, HISTORY_HEIGHT);
-    assert_eq!(chrome_rows(48, 12, false, false), 17);
-    assert_eq!(chrome_rows(48, 4, false, false), 13);
-    assert_eq!(chrome_rows(48, 4, true, false), 14);
-    assert_eq!(chrome_rows(48, 4, true, true), 15);
-    assert_eq!(chrome_rows(48, 0, false, false), 12);
-    assert_eq!(chrome_rows(28, 12, false, false), 23);
-    assert_eq!(chrome_rows(48, usize::MAX, false, false), u16::MAX);
+    assert_eq!(chrome_rows(48, 12, false), 18);
+    assert_eq!(chrome_rows(48, 4, false), 14);
+    assert_eq!(chrome_rows(48, 4, true), 15);
+    assert_eq!(chrome_rows(48, 0, false), 13);
+    assert_eq!(chrome_rows(28, 12, false), 24);
+    assert_eq!(chrome_rows(48, usize::MAX, false), u16::MAX);
 }
 
 #[test]
-fn the_remote_panel_adds_a_disk_usage_row() {
+fn both_panels_show_the_disk_usage_row() {
     let stats = SystemStats {
         disk_used: (12.3 * 1_073_741_824.) as u64,
         disk_total: 50 * 1_073_741_824,
@@ -321,8 +321,10 @@ fn the_remote_panel_adds_a_disk_usage_row() {
     for value in ["硬盘", "12.3/50.0 GiB", "24.6%"] {
         assert!(remote.contains(value), "missing {value}: {remote}");
     }
-    // The local panel never shows the disk row.
-    assert!(!text_of(&render(&stats, 48, 20)).contains("硬盘"));
+    let local = text_of(&render(&stats, 48, 20));
+    for value in ["硬盘", "12.3/50.0 GiB", "24.6%"] {
+        assert!(local.contains(value), "local missing {value}: {local}");
+    }
 }
 
 #[test]
@@ -402,16 +404,16 @@ fn history_scale_is_fixed_at_one_hundred_percent() {
         cpu_history: std::iter::repeat_n(50., 44).collect(),
         ..fixture()
     };
-    let buffer = render(&half, 48, 20);
-    assert_eq!(buffer[(45, 15)].symbol(), " ");
-    assert_eq!(buffer[(45, 16)].symbol(), "▄");
-    assert_eq!(buffer[(45, 17)].symbol(), "█");
+    let buffer = render(&half, 48, 21);
+    assert_eq!(buffer[(45, 16)].symbol(), " ");
+    assert_eq!(buffer[(45, 17)].symbol(), "▄");
+    assert_eq!(buffer[(45, 18)].symbol(), "█");
     let full = SystemStats {
         cpu_history: std::iter::repeat_n(100., 44).collect(),
         ..fixture()
     };
-    let buffer = render(&full, 48, 20);
-    for y in 15..18 {
+    let buffer = render(&full, 48, 21);
+    for y in 16..19 {
         assert_eq!(buffer[(45, y)].symbol(), "█");
     }
 }
@@ -445,13 +447,13 @@ fn fractional_cpu_samples_have_distinct_heights() {
         cpu_history: [4.2, 12.5, 20.8].into(),
         ..fixture()
     };
-    let buffer = render(&stats, 48, 20);
+    let buffer = render(&stats, 48, 21);
     assert!(text_of(&buffer).contains("峰值 20.8%"));
     assert!(text_of(&buffer).contains("0–100%"));
     for (x, symbol) in [(43, "▁"), (44, "▃"), (45, "▅")] {
-        assert_eq!(buffer[(x, 15)].symbol(), " ");
-        assert_eq!(buffer[(x, 16)].symbol(), "─");
-        assert_eq!(buffer[(x, 17)].symbol(), symbol);
+        assert_eq!(buffer[(x, 16)].symbol(), " ");
+        assert_eq!(buffer[(x, 17)].symbol(), "─");
+        assert_eq!(buffer[(x, 18)].symbol(), symbol);
     }
 }
 
@@ -481,14 +483,14 @@ fn invalid_history_samples_are_gaps_not_shifted_timestamps() {
         cpu_history: [0., f64::NAN, f64::INFINITY, -1., 1000., 100.].into(),
         ..fixture()
     };
-    let buffer = render(&stats, 48, 20);
+    let buffer = render(&stats, 48, 21);
     assert!(text_of(&buffer).contains("峰值 100.0%"));
     assert!(text_of(&buffer).contains("最近 6 次采样"));
-    for y in 15..18 {
+    for y in 16..19 {
         for x in 40..44 {
             assert_eq!(
                 buffer[(x, y)].symbol(),
-                if y == 16 { "─" } else { " " },
+                if y == 17 { "─" } else { " " },
                 "{x},{y}"
             );
         }
@@ -511,12 +513,12 @@ fn zero_history_is_empty_and_a_short_spike_is_not_averaged_away() {
         cpu_history: [0., 9., 0.].into(),
         ..fixture()
     };
-    let buffer = render(&stats, 48, 20);
+    let buffer = render(&stats, 48, 21);
     assert!(text_of(&buffer).contains("峰值 9.0%"));
     assert!(text_of(&buffer).contains("0–100%"));
-    assert_eq!(buffer[(44, 17)].symbol(), "▂");
-    for y in 15..18 {
-        let empty = if y == 16 { "─" } else { " " };
+    assert_eq!(buffer[(44, 18)].symbol(), "▂");
+    for y in 16..19 {
+        let empty = if y == 17 { "─" } else { " " };
         assert_eq!(buffer[(43, y)].symbol(), empty);
         assert_eq!(buffer[(45, y)].symbol(), empty);
     }
@@ -524,11 +526,11 @@ fn zero_history_is_empty_and_a_short_spike_is_not_averaged_away() {
         cpu_history: std::iter::repeat_n(0., 44).collect(),
         ..fixture()
     };
-    let buffer = render(&stats, 48, 20);
+    let buffer = render(&stats, 48, 21);
     for x in 2..46 {
-        assert_eq!(buffer[(x, 15)].symbol(), " ");
-        assert_eq!(buffer[(x, 16)].symbol(), "─");
-        assert_eq!(buffer[(x, 17)].symbol(), " ");
+        assert_eq!(buffer[(x, 16)].symbol(), " ");
+        assert_eq!(buffer[(x, 17)].symbol(), "─");
+        assert_eq!(buffer[(x, 18)].symbol(), " ");
     }
 }
 
