@@ -38,20 +38,33 @@ impl Http {
         json_response(request)
     }
 
-    pub fn grok(&self, token: &str) -> Result<Vec<u8>, FetchError> {
-        let response = self
-            .remote
-            .post("https://grok.com/grok_api_v2.GrokBuildBilling/GetGrokCreditsConfig")
-            .bearer_auth(token)
-            .header("Content-Type", "application/grpc-web+proto")
-            .header("x-grpc-web", "1")
-            .header("x-user-agent", "connect-es/2.1.1")
-            .header("Origin", "https://grok.com")
-            .header("Referer", "https://grok.com/")
-            .body(vec![0; 5])
-            .send()
-            .map_err(|_| FetchError::new("Grok 连接失败"))?;
-        response_bytes(response)
+    /// The billing documents the official Grok CLI reads. `weekly` is the
+    /// `?format=credits` view; `monthly` is the same URL without a format, and
+    /// is optional because an account may not be served one.
+    pub fn grok(&self, token: &str) -> Result<(Value, Option<Value>), FetchError> {
+        let request = |url: &'static str| {
+            self.remote
+                .get(url)
+                .bearer_auth(token)
+                .header("Accept", "application/json")
+                .header("X-XAI-Token-Auth", "xai-grok-cli")
+        };
+        let weekly = json_response(request(
+            "https://cli-chat-proxy.grok.com/v1/billing?format=credits",
+        ))?;
+        let monthly = optional_monthly(json_response(request(
+            "https://cli-chat-proxy.grok.com/v1/billing",
+        )))?;
+        Ok((weekly, monthly))
+    }
+}
+
+fn optional_monthly(result: Result<Value, FetchError>) -> Result<Option<Value>, FetchError> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        // The worker must still invalidate rejected tokens and honor backoff.
+        Err(error) if error.invalidate || error.retry_after.is_some() => Err(error),
+        Err(_) => Ok(None),
     }
 }
 
@@ -70,33 +83,11 @@ fn json_response(request: RequestBuilder) -> Result<Value, FetchError> {
 fn response_bytes(mut response: Response) -> Result<Vec<u8>, FetchError> {
     let status = response.status().as_u16();
     if status != 200 {
-        let mut error = match status {
-            401 => FetchError::auth("登录或凭据失效 · 401"),
-            403 => FetchError::new("无查询权限 · 403"),
-            429 => {
-                let mut error = FetchError::new("查询受限 · 稍后重试");
-                error.retry_after = Some(Duration::from_secs(60));
-                error
-            }
-            300..=399 => FetchError::new("需要重新登录"),
-            _ => FetchError::new(format!("服务暂不可用 · {status}")),
-        };
-        if let Some(value) = response
+        let retry_after = response
             .headers()
             .get("retry-after")
-            .and_then(|v| v.to_str().ok())
-        {
-            let seconds = value.parse::<u64>().ok().or_else(|| {
-                chrono::DateTime::parse_from_rfc2822(value)
-                    .ok()
-                    .map(|t| (t.timestamp() - chrono::Utc::now().timestamp()).max(1) as u64)
-            });
-            // Keep malformed/absurd headers from overflowing Instant arithmetic.
-            error.retry_after = seconds
-                .map(|s| Duration::from_secs(s.clamp(5, 365 * 86400)))
-                .or(error.retry_after);
-        }
-        return Err(error);
+            .and_then(|v| v.to_str().ok());
+        return Err(status_error(status, retry_after));
     }
     let mut bytes = Vec::new();
     response
@@ -111,4 +102,57 @@ fn response_bytes(mut response: Response) -> Result<Vec<u8>, FetchError> {
         return Err(FetchError::new("服务未返回额度"));
     }
     Ok(bytes)
+}
+
+fn status_error(status: u16, retry_after: Option<&str>) -> FetchError {
+    let mut error = match status {
+        401 => FetchError::auth("登录或凭据失效 · 401"),
+        403 => FetchError::new("无查询权限 · 403"),
+        429 => {
+            let mut error = FetchError::new("查询受限 · 稍后重试");
+            error.retry_after = Some(Duration::from_secs(60));
+            error
+        }
+        300..=399 => FetchError::new("需要重新登录"),
+        _ => FetchError::new(format!("服务暂不可用 · {status}")),
+    };
+    if let Some(value) = retry_after {
+        let seconds = value.parse::<u64>().ok().or_else(|| {
+            chrono::DateTime::parse_from_rfc2822(value)
+                .ok()
+                .map(|t| (t.timestamp() - chrono::Utc::now().timestamp()).max(1) as u64)
+        });
+        // Keep malformed/absurd headers from overflowing Instant arithmetic.
+        error.retry_after = seconds
+            .map(|s| Duration::from_secs(s.clamp(5, 365 * 86400)))
+            .or(error.retry_after);
+    }
+    error
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn optional_monthly_view_preserves_auth_and_backoff() {
+        for (status, header, seconds) in [
+            (429, None, 60),
+            (429, Some("120"), 120),
+            (503, Some("90"), 90),
+        ] {
+            let error = optional_monthly(Err(status_error(status, header))).unwrap_err();
+            assert_eq!(error.retry_after, Some(Duration::from_secs(seconds)));
+        }
+        assert!(
+            optional_monthly(Err(status_error(401, None)))
+                .unwrap_err()
+                .invalidate
+        );
+        assert!(
+            optional_monthly(Err(status_error(404, None)))
+                .unwrap()
+                .is_none()
+        );
+    }
 }

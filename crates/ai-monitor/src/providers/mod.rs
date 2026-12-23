@@ -25,7 +25,6 @@ pub struct Prepared {
     token: String,
     account: Option<String>,
     profile: Option<PathBuf>,
-    expires: Option<i64>,
 }
 
 pub fn prepare(source: Source, config: &Config) -> Result<Prepared, FetchError> {
@@ -34,7 +33,6 @@ pub fn prepare(source: Source, config: &Config) -> Result<Prepared, FetchError> 
         token: String::new(),
         account: None,
         profile: None,
-        expires: None,
     };
     match source {
         Source::Codex => {
@@ -69,34 +67,9 @@ pub fn prepare(source: Source, config: &Config) -> Result<Prepared, FetchError> 
             }
         }
         Source::Grok => {
-            let auth = read_json(&config.grok.join("auth.json"))?;
-            let auth = auth
-                .as_object()
-                .and_then(|map| {
-                    map.iter()
-                        .find(|(key, _)| key.starts_with("https://auth.x.ai"))
-                })
-                .map(|(_, auth)| auth)
-                .ok_or_else(|| FetchError::auth("请先登录 SuperGrok"))?;
-            input.token = auth
-                .get("key")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .into();
-            input.account = auth
-                .get("user_id")
-                .and_then(Value::as_str)
-                .map(str::to_owned);
-            input.expires = auth.get("expires_at").and_then(parse::timestamp);
-            if input.token.is_empty() {
-                return Err(FetchError::auth("请先登录 SuperGrok"));
-            }
-            if input
-                .expires
-                .is_some_and(|t| t <= chrono::Utc::now().timestamp())
-            {
-                return Err(FetchError::auth("登录已过期 · 请登录 Grok"));
-            }
+            let credential = grok_credential(&config.omp, chrono::Utc::now().timestamp())?;
+            input.token = credential.access;
+            input.account = credential.account;
         }
         Source::OpenRouter => {
             if config.openrouter_key.exists() {
@@ -154,7 +127,10 @@ pub fn fetch(
             &input.token,
             None,
         )?),
-        Source::Grok => grok::parse(&http.grok(&input.token)?),
+        Source::Grok => {
+            let (weekly, monthly) = http.grok(&input.token)?;
+            grok::parse(&weekly, monthly.as_ref(), chrono::Utc::now().timestamp())
+        }
     }
 }
 
@@ -183,18 +159,90 @@ fn opencode_key(root: &Path, provider: &str) -> Result<String, FetchError> {
         .map(str::to_owned)
         .ok_or_else(|| FetchError::auth("未配置余额查询凭据"))
 }
-fn omp_auth_key_in_db(path: &Path, provider: &str) -> Option<String> {
-    omp_auth_key_in_db_with(path, provider, &vault_master_key)
+/// An omp OAuth credential as stored, decoded once and never logged.
+struct Oauth {
+    access: String,
+    account: Option<String>,
+    /// Unix seconds; `None` when omp recorded no expiry.
+    expires: Option<i64>,
 }
 
-fn omp_auth_key_in_db_with(
+fn grok_credential(omp_root: &Path, now: i64) -> Result<Oauth, FetchError> {
+    let mut saw_expired = false;
+    // Each DB is ordered newest first. Skip expired rows within each profile
+    // before comparing its best candidate with the other profiles.
+    let mut usable = |data: &Value| {
+        let credential = oauth(data)?;
+        if credential.expires.is_some_and(|expiry| expiry <= now) {
+            saw_expired = true;
+            return None;
+        }
+        Some(credential)
+    };
+    omp_databases(omp_root)
+        .filter_map(|path| omp_credential_in_db(&path, "xai-oauth", &vault_master_key, &mut usable))
+        .max_by_key(|(updated, _)| *updated)
+        .map(|(_, credential)| credential)
+        .ok_or_else(|| {
+            // Only omp refreshes its credentials.
+            if saw_expired {
+                FetchError::auth("登录已过期 · 请在 omp 重新登录 Grok")
+            } else {
+                FetchError::auth("请先在 omp 登录 SuperGrok")
+            }
+        })
+}
+
+fn api_key(data: &Value) -> Option<String> {
+    data.get("key")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|key| !key.is_empty())
+        .map(str::to_owned)
+}
+
+fn oauth(data: &Value) -> Option<Oauth> {
+    let access = data
+        .get("access")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|token| !token.is_empty())?;
+    Some(Oauth {
+        access: access.to_owned(),
+        account: data
+            .get("accountId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned),
+        // omp stores milliseconds since the epoch.
+        expires: data
+            .get("expires")
+            .and_then(Value::as_i64)
+            .map(|ms| ms.div_euclid(1000)),
+    })
+}
+
+fn omp_databases(omp_root: &Path) -> impl Iterator<Item = PathBuf> {
+    let mut paths = vec![omp_root.join("agent/agent.db"), omp_root.join("agent.db")];
+    if let Ok(entries) = fs::read_dir(omp_root.join("profiles")) {
+        let mut profiles: Vec<_> = entries
+            .filter_map(Result::ok)
+            .map(|entry| entry.path().join("agent/agent.db"))
+            .filter(|path| path.is_file())
+            .collect();
+        profiles.sort();
+        paths.extend(profiles);
+    }
+    paths.into_iter().filter(|path| path.is_file())
+}
+
+fn omp_credential_in_db<T>(
     path: &Path,
     provider: &str,
     master_key: &dyn Fn() -> Option<Vec<u8>>,
-) -> Option<String> {
-    if !path.is_file() {
-        return None;
-    }
+    mut extract: impl FnMut(&Value) -> Option<T>,
+) -> Option<(i64, T)> {
     let connection = rusqlite::Connection::open_with_flags(
         path,
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -209,9 +257,9 @@ fn omp_auth_key_in_db_with(
         .ok()?
         .any(|name| name.as_deref() == Ok("salt"));
     let sql = if has_salt {
-        "SELECT data, salt FROM auth_credentials WHERE provider = ?1 AND disabled_cause IS NULL ORDER BY updated_at DESC, id DESC"
+        "SELECT data, salt, updated_at FROM auth_credentials WHERE provider = ?1 AND disabled_cause IS NULL ORDER BY updated_at DESC, id DESC"
     } else {
-        "SELECT data, NULL FROM auth_credentials WHERE provider = ?1 AND disabled_cause IS NULL ORDER BY updated_at DESC, id DESC"
+        "SELECT data, NULL, updated_at FROM auth_credentials WHERE provider = ?1 AND disabled_cause IS NULL ORDER BY updated_at DESC, id DESC"
     };
     let mut stmt = connection.prepare(sql).ok()?;
     let mut rows = stmt.query([provider]).ok()?;
@@ -239,10 +287,9 @@ fn omp_auth_key_in_db_with(
             }
         };
         if let Ok(data) = serde_json::from_str::<Value>(&text)
-            && let Some(key) = data.get("key").and_then(Value::as_str)
-            && !key.trim().is_empty()
+            && let Some(found) = extract(&data)
         {
-            return Some(key.trim().to_string());
+            return Some((row.get(2).unwrap_or(i64::MIN), found));
         }
     }
     None
@@ -300,27 +347,10 @@ fn vault_master_key() -> Option<Vec<u8>> {
 }
 
 pub fn omp_auth_key(omp_root: &Path, provider: &str) -> Option<String> {
-    if let Some(key) = omp_auth_key_in_db(&omp_root.join("agent/agent.db"), provider) {
-        return Some(key);
-    }
-    if let Some(key) = omp_auth_key_in_db(&omp_root.join("agent.db"), provider) {
-        return Some(key);
-    }
-    let profiles = omp_root.join("profiles");
-    if let Ok(entries) = fs::read_dir(&profiles) {
-        let mut paths: Vec<_> = entries
-            .filter_map(Result::ok)
-            .map(|e| e.path().join("agent/agent.db"))
-            .filter(|p| p.is_file())
-            .collect();
-        paths.sort();
-        for path in paths {
-            if let Some(key) = omp_auth_key_in_db(&path, provider) {
-                return Some(key);
-            }
-        }
-    }
-    None
+    // API keys retain the default database's precedence over profiles.
+    omp_databases(omp_root)
+        .find_map(|path| omp_credential_in_db(&path, provider, &vault_master_key, api_key))
+        .map(|(_, key)| key)
 }
 
 fn opencode_go_key(omp_root: &Path, opencode_root: &Path) -> Result<String, FetchError> {
@@ -460,7 +490,17 @@ mod tests {
         assert_eq!(key, "auth_json_key");
     }
 
-    fn create_salted_agent_db(db_path: &Path, records: &[(i64, String, Option<String>, i64)]) {
+    /// One `auth_credentials` row; `data` is stored as given, sealed or not.
+    struct Row<'a> {
+        id: i64,
+        provider: &'a str,
+        data: &'a str,
+        salt: Option<String>,
+        disabled: Option<&'a str>,
+        updated_at: i64,
+    }
+
+    fn create_salted_agent_db(db_path: &Path, records: &[Row<'_>]) {
         if let Some(parent) = db_path.parent() {
             fs::create_dir_all(parent).unwrap();
         }
@@ -478,10 +518,10 @@ mod tests {
             );",
         )
         .unwrap();
-        for (id, data, salt, updated_at) in records {
+        for row in records {
             conn.execute(
-                "INSERT INTO auth_credentials (id, provider, credential_type, data, salt, disabled_cause, created_at, updated_at) VALUES (?1, 'opencode-go', 'api_key', ?2, ?3, NULL, ?4, ?4)",
-                rusqlite::params![id, data, salt, updated_at],
+                "INSERT INTO auth_credentials (id, provider, credential_type, data, salt, disabled_cause, created_at, updated_at) VALUES (?1, ?2, 'oauth', ?3, ?4, ?5, ?6, ?6)",
+                rusqlite::params![row.id, row.provider, row.data, row.salt, row.disabled, row.updated_at],
             )
             .unwrap();
         }
@@ -510,22 +550,131 @@ mod tests {
         let salt = [9u8; 16];
         let dir = tempdir().unwrap();
         let db_path = dir.path().join("agent/agent.db");
+        let sealed = seal(&master, &salt, r#"{"key":"sealed_key","source":"manual"}"#);
         create_salted_agent_db(
             &db_path,
             &[
-                (1, r#"{"key":"plain_key"}"#.to_string(), None, 50),
-                (
-                    2,
-                    seal(&master, &salt, r#"{"key":"sealed_key","source":"manual"}"#),
-                    Some(STANDARD.encode(salt)),
-                    100,
-                ),
+                Row {
+                    id: 1,
+                    provider: "opencode-go",
+                    data: r#"{"key":"plain_key"}"#,
+                    salt: None,
+                    disabled: None,
+                    updated_at: 50,
+                },
+                Row {
+                    id: 2,
+                    provider: "opencode-go",
+                    data: &sealed,
+                    salt: Some(STANDARD.encode(salt)),
+                    disabled: None,
+                    updated_at: 100,
+                },
             ],
         );
-        let key = omp_auth_key_in_db_with(&db_path, "opencode-go", &|| Some(master.to_vec()));
+        let key = omp_credential_in_db(&db_path, "opencode-go", &|| Some(master.to_vec()), api_key)
+            .map(|(_, key)| key);
         assert_eq!(key.as_deref(), Some("sealed_key"));
-        let key = omp_auth_key_in_db_with(&db_path, "opencode-go", &|| None);
+        let key =
+            omp_credential_in_db(&db_path, "opencode-go", &|| None, api_key).map(|(_, key)| key);
         assert_eq!(key.as_deref(), Some("plain_key"));
+    }
+
+    #[test]
+    fn grok_selects_the_newest_usable_login_across_and_within_profiles() {
+        let dir = tempdir().unwrap();
+        let row = |id, data| Row {
+            id,
+            provider: "xai-oauth",
+            data,
+            salt: None,
+            disabled: None,
+            updated_at: id,
+        };
+        create_salted_agent_db(
+            &dir.path().join("agent/agent.db"),
+            &[row(10, r#"{"access":"default","expires":120000}"#)],
+        );
+        create_salted_agent_db(
+            &dir.path().join("profiles/work/agent/agent.db"),
+            &[
+                row(20, r#"{"access":"work","expires":150000}"#),
+                row(30, r#"{"access":"expired","expires":100000}"#),
+            ],
+        );
+        for now in [100, 120] {
+            assert_eq!(grok_credential(dir.path(), now).unwrap().access, "work");
+        }
+        assert!(
+            grok_credential(dir.path(), 150)
+                .err()
+                .unwrap()
+                .message
+                .contains("已过期")
+        );
+    }
+
+    #[test]
+    fn omp_oauth_reads_the_newest_active_access_token_and_its_millisecond_expiry() {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        let master = [7u8; 32];
+        let salt = [9u8; 16];
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("agent/agent.db");
+        let sealed = seal(
+            &master,
+            &salt,
+            r#"{"access":"  fresh  ","accountId":" d718938b ","expires":1798032312125}"#,
+        );
+        create_salted_agent_db(
+            &db_path,
+            &[
+                Row {
+                    id: 1,
+                    provider: "xai-oauth",
+                    data: r#"{"access":"old"}"#,
+                    salt: None,
+                    disabled: None,
+                    updated_at: 50,
+                },
+                Row {
+                    id: 2,
+                    provider: "xai-oauth",
+                    data: r#"{"access":"deleted"}"#,
+                    salt: None,
+                    disabled: Some("deleted by user"),
+                    updated_at: 400,
+                },
+                // An API-key row under the same provider is not an OAuth grant.
+                Row {
+                    id: 3,
+                    provider: "xai-oauth",
+                    data: r#"{"key":"not_a_token"}"#,
+                    salt: None,
+                    disabled: None,
+                    updated_at: 300,
+                },
+                Row {
+                    id: 4,
+                    provider: "xai-oauth",
+                    data: &sealed,
+                    salt: Some(STANDARD.encode(salt)),
+                    disabled: None,
+                    updated_at: 200,
+                },
+            ],
+        );
+        let (_, credential) =
+            omp_credential_in_db(&db_path, "xai-oauth", &|| Some(master.to_vec()), oauth).unwrap();
+        assert_eq!(credential.access, "fresh");
+        assert_eq!(credential.account.as_deref(), Some("d718938b"));
+        assert_eq!(credential.expires, Some(1798032312));
+        // Without the vault only the plaintext rows remain: the API-key row is
+        // not a grant, so the older token is what is left.
+        let (_, fallback) = omp_credential_in_db(&db_path, "xai-oauth", &|| None, oauth).unwrap();
+        assert_eq!(fallback.access, "old");
+        assert_eq!(fallback.expires, None);
+        assert!(omp_credential_in_db(&db_path, "anthropic", &|| None, oauth).is_none());
     }
 
     #[test]

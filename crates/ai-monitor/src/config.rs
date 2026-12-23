@@ -43,7 +43,6 @@ struct FileConfig {
     agy2_home: Option<String>,
     opencode_home: Option<String>,
     omp_home: Option<String>,
-    grok_home: Option<String>,
     openrouter_key_file: Option<String>,
     usage_db: Option<String>,
     /// YYYY-MM-DD，本地消耗累计天数的起始自然日（含）。
@@ -138,7 +137,7 @@ fn parse_config(text: &str) -> Result<FileConfig, String> {
                 "codex_home" => config.codex_home = Some(unquoted.to_owned()),
                 "opencode_home" => config.opencode_home = Some(unquoted.to_owned()),
                 "omp_home" => config.omp_home = Some(unquoted.to_owned()),
-                "grok_home" => config.grok_home = Some(unquoted.to_owned()),
+                "grok_home" => {} // Retired: SuperGrok credentials now come from omp.
                 "usage_db" => config.usage_db = Some(unquoted.to_owned()),
                 "usage_start" => config.usage_start = Some(unquoted.to_owned()),
                 "cloudflare_account_id" => config.cloudflare_account_id = Some(unquoted.to_owned()),
@@ -167,7 +166,6 @@ pub struct Config {
     pub agy2: PathBuf,
     pub opencode: PathBuf,
     pub omp: PathBuf,
-    pub grok: PathBuf,
     pub openrouter_key: PathBuf,
     /// sqlite database written by the herdr-usage collector. Read-only here.
     pub usage_db: PathBuf,
@@ -232,12 +230,6 @@ impl Config {
                 env::var_os("OMP_HOME")
                     .map(PathBuf::from)
                     .unwrap_or_else(|| home.join(".omp")),
-            ),
-            grok: expand(
-                file.grok_home,
-                env::var_os("GROK_HOME")
-                    .map(PathBuf::from)
-                    .unwrap_or_else(|| home.join(".grok")),
             ),
             openrouter_key: expand(
                 file.openrouter_key_file,

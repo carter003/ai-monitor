@@ -160,12 +160,12 @@ pub fn openrouter(value: &Value) -> Result<Vec<Card>, FetchError> {
     }])
 }
 
-fn safe_label(value: &str) -> String {
+pub(super) fn safe_label(value: &str) -> String {
     value.chars().filter(|c| !c.is_control()).take(45).collect()
 }
 
 /// 官方 JSON 数字自带的小数位数；整数返回 0。调用方按剩余值换算后限位。
-fn decimals(value: &Value) -> u8 {
+pub(super) fn decimals(value: &Value) -> u8 {
     // serde_json 的整数永远不是 f64，一个分支即覆盖整数与非数字。
     if !value.is_f64() {
         return 0;

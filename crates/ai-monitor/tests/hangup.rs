@@ -88,12 +88,12 @@ fn isolated_config(dir: &Path) -> PathBuf {
              web_port = {port}\n\
              codex_home = \"{}\"\n\
              opencode_home = \"{}\"\n\
-             grok_home = \"{}\"\n\
+             omp_home = \"{}\"\n\
              openrouter_key_file = \"{}\"\n\
              usage_db = \"{}\"\n",
             dir.join("codex").display(),
             dir.join("opencode").display(),
-            dir.join("grok").display(),
+            dir.join("omp").display(),
             dir.join("openrouter.key").display(),
             dir.join("usage.db").display(),
         ),
@@ -134,7 +134,7 @@ fn start_ui(socket: &str, config: &Path, home: &Path, binary: &Path) -> i32 {
         .env("AI_MONITOR_CONFIG", config)
         .env("HOME", home)
         .env_remove("CODEX_HOME")
-        .env_remove("GROK_HOME")
+        .env_remove("OMP_HOME")
         .env_remove("XDG_DATA_HOME")
         .env_remove("XDG_CONFIG_HOME")
         .env_remove("OPENROUTER_MANAGEMENT_KEY")
