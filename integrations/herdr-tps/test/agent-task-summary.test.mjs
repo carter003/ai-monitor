@@ -9,9 +9,11 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import {
+  MAX_OMP_TASK_CHARS,
   clampTask,
   planTaskUpdates,
   summarizeAgent,
+  taskFromOmpRecap,
   taskFromTerminalTitle,
   taskFromUserText,
 } from '../lib/agent-task-summary.mjs';
@@ -39,7 +41,42 @@ test('user text keeps the first meaningful line and stays inside 80 characters',
   assert.equal(taskFromUserText(' \n\n'), '');
   const clamped = clampTask(`${'任务'.repeat(50)}\n下一行`);
   assert.equal([...clamped].length, 80);
+  assert.equal(clamped.endsWith('…'), true);
   assert.equal(clamped.includes('\n'), false);
+});
+
+test('OMP task summary extracts the recap goal clause within 28 chars and falls back cleanly', () => {
+  assert.equal(
+    taskFromOmpRecap('目标是调用 erp-ops-release sofi 发布首光；已修复公网核验与监控注入冲突并完成发布，在役版本 261de7740（0.7.1），台账已登记。下一步无需操作。'),
+    '调用 erp-ops-release sofi 发布首光',
+  );
+  const poTask = taskFromOmpRecap('目标是把生产环境中的 PO2612209 采购数量从 10,300 改为 10,206，并将付款调整为实际已付 1,500 元、尾款 3,705.06 元两笔。当前未执行任何写入，下一步需你确认是否授权全额冲正。');
+  assert.equal(poTask.includes('PO2612209'), true);
+  assert.equal(poTask.includes('10,3…'), false);
+  assert.equal(poTask.endsWith('…'), true);
+  assert.ok([...poTask].length <= MAX_OMP_TASK_CHARS);
+
+  // A comma-decimal split must never leave `10,3` before the ellipsis.
+  assert.equal(clampTask('把 PO2612209 采购数量从 10,300 改为 10,206 并同步台账', 20).includes('10,3'), false);
+  assert.equal(taskFromOmpRecap('目标是将盘点差异调整为零，已核对 3 笔单据；下一步提交审批。'), '将盘点差异调整为零');
+  assert.equal(taskFromOmpRecap('   \n '), '');
+
+  const base = [
+    JSON.stringify({ type: 'message', message: { role: 'user', content: '请帮我处理生产订单调整以及后续对账的一系列核对工作，先只做只读检查不要写入' } }),
+    JSON.stringify({ type: 'title', title: '修改 tencent sofi PO2612209 采购数量', source: 'auto' }),
+  ].join('\n') + '\n';
+  // Error or blank recap falls back to title, clamped to the OMP limit.
+  const titleFallback = '修改 tencent sofi PO2612209 采…';
+  assert.equal([...titleFallback].length, MAX_OMP_TASK_CHARS);
+  for (const [stopReason, reply] of [['error', '错误概要'], ['stop', '  \n ']]) {
+    assert.equal(lastOmpTaskText(base + JSON.stringify({
+      type: 'model_usage', purpose: 'recap', stopReason, completion: { reply },
+    })), titleFallback);
+  }
+  // Without title or recap, user line also respects the OMP length cap.
+  const onlyUser = lastOmpTaskText(base.split('\n')[0]);
+  assert.ok([...onlyUser].length <= MAX_OMP_TASK_CHARS);
+  assert.equal(onlyUser.endsWith('…'), true);
 });
 
 test('summarize prefers a title, then a conversation title, then the user line', () => {
@@ -77,7 +114,7 @@ test('session tails ignore partial lines and skip image-only user records', () =
     JSON.stringify({ type: 'model_usage', purpose: 'recap', stopReason: 'error', completion: { reply: '失败概括' } }),
     JSON.stringify({ type: 'model_usage', purpose: 'recap', stopReason: 'stop', completion: { reply: '已改为向奋发创建采购草稿。下一步待确认。' } }),
   ].join('\n');
-  assert.equal(lastOmpTaskText(summarized), '已改为向奋发创建采购草稿。下一步待确认。');
+  assert.equal(lastOmpTaskText(summarized), '已改为向奋发创建采购草稿');
   assert.equal(lastOmpTaskText(summarized.split('\n').slice(0, 2).join('\n')), '采购收货更正');
 });
 
@@ -177,7 +214,7 @@ test('OMP reads only appended records, preserves priority and resets on truncati
   assert.equal(readOmpSession(file, path.join(root, 'other'), cache), '');
   const user = content => JSON.stringify({ type: 'message', message: { role: 'user', content } }) + '\n';
   const title = title => JSON.stringify({ type: 'title', title }) + '\n';
-  const recap = Buffer.from(JSON.stringify({ purpose: 'recap', completion: { reply: '概要' } }) + '\n');
+  const recap = Buffer.from(JSON.stringify({ purpose: 'recap', completion: { reply: '目标是核对概要；已完成一部分。' } }) + '\n');
   const history = '{"type":"other"}\n'.repeat(10000);
   fs.writeFileSync(file, user('initial') + history);
   assert.equal(read(), 'initial');
@@ -195,14 +232,14 @@ test('OMP reads only appended records, preserves priority and resets on truncati
   fs.appendFileSync(file, recap.subarray(0, split));
   assert.equal(read(), 'title');
   fs.appendFileSync(file, recap.subarray(split));
-  assert.equal(read(), '概要');
+  assert.equal(read(), '核对概要');
   fs.appendFileSync(file, title('later'));
-  assert.equal(read(), '概要');
+  assert.equal(read(), '核对概要');
 
   fs.writeFileSync(file, user('short'));
   assert.equal(read(), 'short');
   fs.appendFileSync(file, recap);
-  assert.equal(read(), '概要');
+  assert.equal(read(), '核对概要');
   fs.writeFileSync(file, title('regrown') + history);
   assert.equal(read(), 'regrown');
   fs.writeFileSync(file + '.new', user('replaced') + history + history);

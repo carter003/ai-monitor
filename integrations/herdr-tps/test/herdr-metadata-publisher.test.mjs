@@ -1,4 +1,5 @@
 delete process.env.CODEX_THREAD_ID;
+delete process.env.OMPCODE;
 delete process.env.HERDR_TPS_OMP_TOPLEVEL;
 import assert from 'node:assert/strict';
 import { mkdtemp, rm } from 'node:fs/promises';

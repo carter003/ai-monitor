@@ -1,7 +1,13 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
-import { contentText, taskFromUserText } from './agent-task-summary.mjs';
+import {
+  MAX_OMP_TASK_CHARS,
+  clampTask,
+  contentText,
+  taskFromOmpRecap,
+  taskFromUserText,
+} from './agent-task-summary.mjs';
 
 const SESSION_ID = /^[0-9a-z-]{8,80}$/i;
 
@@ -18,8 +24,9 @@ function ompRecapReply(record) {
   return typeof reply === 'string' ? reply : '';
 }
 
-// OMP writes a short auto title and, after each turn, a footer recap. The recap
-// is the current task summary; the title covers sessions that have not recapped yet.
+// OMP writes a short auto title once and refreshes a footer recap after turns.
+// Prefer the current goal clause from the latest recap, then the session title,
+// then the first user line; each stays within MAX_OMP_TASK_CHARS.
 function applyOmpLine(state, line) {
   if (!line.includes('"title"') && !line.includes('"recap"') && !line.includes('"user"')) return;
   let record;
@@ -28,7 +35,7 @@ function applyOmpLine(state, line) {
     state.title = record.title;
   }
   const reply = ompRecapReply(record);
-  if (reply && taskFromUserText(reply)) state.recap = reply;
+  if (reply && taskFromOmpRecap(reply)) state.recap = reply;
   if (record.type === 'message' && record.message?.role === 'user') {
     const text = contentText(record.message.content);
     if (taskFromUserText(text)) state.user = text;
@@ -36,7 +43,9 @@ function applyOmpLine(state, line) {
 }
 
 function ompTask(state) {
-  return state.recap || state.title || state.user || '';
+  return taskFromOmpRecap(state.recap)
+    || clampTask(state.title, MAX_OMP_TASK_CHARS)
+    || clampTask(taskFromUserText(state.user), MAX_OMP_TASK_CHARS);
 }
 
 export function lastOmpTaskText(jsonl) {

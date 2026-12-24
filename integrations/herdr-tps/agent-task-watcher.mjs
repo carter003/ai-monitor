@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Publishes a one-line `$task` token for each live herdr agent. Codex uses the
-// OSC title summary; OMP prefers the recap or title; agy uses its conversation
-// title. Does not restart agents or the herdr server.
+// OSC title summary; OMP uses the recap goal clause or title (<=28 chars);
+// agy uses its conversation title. Does not restart agents or the herdr server.
 import fs from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';

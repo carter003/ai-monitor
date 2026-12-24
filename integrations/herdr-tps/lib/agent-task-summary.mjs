@@ -4,16 +4,43 @@
 export const TASK_SOURCE = 'herdr:task';
 export const TASK_TOKEN = 'task';
 export const MAX_TASK_CHARS = 80;
+// OMP recaps/titles summarize whole tasks; keep them to roughly two sidebar
+// rows instead of letting a full progress paragraph fill the agents bar.
+export const MAX_OMP_TASK_CHARS = 28;
 
 const ACTIVITY_GLYPHS = '·✢✳✶✻✽◐◓◑◒';
 
-export function clampTask(text) {
+export function clampTask(text, maxChars = MAX_TASK_CHARS) {
   const collapsed = String(text ?? '')
     .replace(/[\u0000-\u001f\u007f]/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
   if (!collapsed) return '';
-  return [...collapsed].slice(0, MAX_TASK_CHARS).join('').trim();
+  const chars = [...collapsed];
+  if (chars.length <= maxChars) return collapsed;
+  let head = chars.slice(0, Math.max(1, maxChars - 1)).join('');
+  // Do not cut a thousands-separated number in half (`10,3` -> drop `10,`).
+  if (/,\d{1,2}$/.test(head)) {
+    const withoutPartial = head.replace(/\d[\d,]*$/, '').trimEnd();
+    if (withoutPartial) head = withoutPartial;
+  }
+  return head.trimEnd() + '…';
+}
+
+const OMP_GOAL_PREFIX = /^(?:(?:整体)?目标(?:是|为)\s*|(?:整体)?目标\s*[:：]\s*|goal\s*:\s*)/i;
+const OMP_STATUS_SPLIT = /[;；。\n]|[，,](?=\s*(?:已|当前|目前|但|然而|下一步|无需))/;
+
+// OMP recaps follow "goal; progress. next action" in <40 words, often ~80
+// Chinese characters. Keep only the goal clause for the narrow agents bar.
+export function taskFromOmpRecap(reply, maxChars = MAX_OMP_TASK_CHARS) {
+  const firstLine = String(reply ?? '')
+    .split(/\r?\n/)
+    .map(line => line.replace(/\s+/g, ' ').trim())
+    .find(line => line && !NOISE_LINE.test(line));
+  if (!firstLine) return '';
+  const withoutPrefix = firstLine.replace(OMP_GOAL_PREFIX, '').trim();
+  const goalClause = withoutPrefix.split(OMP_STATUS_SPLIT, 1)[0]?.trim() || withoutPrefix;
+  return clampTask(goalClause, maxChars);
 }
 
 function stripActivityGlyph(title) {

@@ -15,8 +15,8 @@
 | `lib/codex-rollout-follower.mjs` | UTF8 半行保护、模型事件、权威 output tokens 与生成时长 |
 | `install.mjs` | 预检、备份、原子二进制归位、扩展/Hook 及 `~/.codex/herdr-tps-hook` 安装与卸载 |
 | `agent-task-watcher.mjs` | 给每个 agent 发布 `$task` 概要；不重启 herdr 或 agent |
-| `lib/agent-task-summary.mjs` | 标题/用户首行裁成单行 80 字符 |
-| `lib/agent-task-sources.mjs` | 增量读取 OMP 会话和查询 agy 会话标题，不访问 Codex rollout |
+| `lib/agent-task-summary.mjs` | 单行清洗与省略截断（默认 80 字符；OMP 28 字符）与 recap 目标分句提取 |
+| `lib/agent-task-sources.mjs` | 增量读取 OMP 会话（recap 目标分句 → title → 用户首行）和查询 agy 会话标题，不访问 Codex rollout |
 
 模型继承内部路径通过 try/catch 隔离；TPS 只在 Herdr 环境加载公开 Tokenizer。OMP 进入根 UI 后设置 `HERDR_TPS_OMP_TOPLEVEL=String(process.pid)`；同 PID 热重载放行，派生进程 PID 不同则禁止上报。Codex Hook 对任何非空 OMP 标记退出。Publisher 在创建时保存资格，避免根进程自身标记关闭已启动的发布器。
 
